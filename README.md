@@ -2,6 +2,8 @@
 
 A port of the [FileHarbor](https://github.com/Mr-sanabi/FileHarbor) disk scanner from Rust to [Blood](https://github.com/anomalyco/blood) 0.0.22. It reads the NTFS Master File Table (MFT) of a Windows volume and shows what takes up space. There are two programs: a console scanner that writes the same JSON as the Rust version, and a window with the folder tree.
 
+![The FileHarbor window with a scanned folder](docs/window.png)
+
 ## Results
 
 Full scans of two test volumes, in milliseconds. Median (min–max) of 10 release runs:
