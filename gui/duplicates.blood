@@ -1,0 +1,307 @@
+/// Files with the same content. Candidates come from the scan, and only files of equal size are read.
+namespace fileharbor.gui
+
+/// Bytes read at each end before a file is hashed in full.
+priv const SAMPLE: u64 = 4096
+/// Files up to this size are read once and whole.
+priv const WHOLE: u64 = 65536
+priv const CHUNK: u64 = 1048576
+/// Directory, reparse point, offline and recall attributes.
+priv const UNREADABLE: u32 = 0x10 | 0x400 | 0x1000 | 0x40000 | 0x400000
+priv const BACKUP_SEMANTICS: u32 = 0x0200_0000
+priv const REPARSE_NO_RECALL: u32 = 0x0030_0000
+priv const NO_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+pub struct Candidate {
+    pub id: u64
+    pub size: u64
+    pub reference: u64
+    pub modified: Option<i64>
+}
+
+pub struct Candidates {
+    pub files: Vec<Candidate>
+    pub skipped: u64
+    pub packed: u64
+}
+
+@derive(Copy)
+pub struct Copy { pub id: u64, pub allocated: Option<u64> }
+
+pub struct Group {
+    pub files: Vec<Copy>
+    /// Different files. Hard links of one file are not copies of each other.
+    pub copies: u64
+    pub size: u64
+    pub allocated: Option<u64>
+    pub partial: bool
+}
+
+pub struct Duplicates {
+    pub groups: Vec<Group>
+    pub files: u64
+    pub skipped: u64
+    pub packed: u64
+    pub changed: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Digest { a: u64, b: u64, c: u64, d: u64 }
+
+/// What Windows reports about an open file. Any difference means that the file changed.
+@derive(Copy, Eq)
+priv struct Stamp {
+    size: u64
+    allocated: Option<u64>
+    created: u64
+    modified: u64
+    changed: u64
+    attributes: u32
+}
+
+@derive(Copy)
+priv struct Read { file: Candidate, stamp: Stamp, digest: Digest }
+
+/// Why a file has no digest.
+@derive(Copy)
+priv enum Miss { Unavailable, Changed, Stopped }
+
+/// The files under a folder that a duplicate search can read.
+pub fn candidates(tree: fileharbor.Tree, folder: u64) -> Candidates {
+    let found = Candidates { files: [], skipped: 0, packed: 0 }
+    let pending: Vec<u64> = [folder]
+    while pending.try_pop() is .Some(at) {
+        for id in tree.nodes[at].children {
+            let node = tree.nodes[id]
+            if node.directory {
+                if node.children.len() > 0 { pending.push(id) }
+            } else if node.wof {
+                found.packed += 1
+            } else if node.logical is .Some(size) && !node.skipped && !node.link && node.reference != 0 {
+                // Empty files are all equal, but they are not copies of anything.
+                if size != 0 { found.files.push(Candidate { id, size, reference: node.reference, modified: node.modified }) }
+            } else {
+                found.skipped += 1
+            }
+        }
+    }
+    found
+}
+
+/// `live` holds the number of the job that the user still waits for.
+pub fn stopped(live: std.sync.Shared<std.sync.Atomic<u64>>, job: u64) -> bool { live.with { value => value.load(.Relaxed) } != job }
+
+/// Any handle on a volume lets Windows open its files by reference.
+priv fn volume_hint(root: str) -> u64 needs { fileharbor.Win32 } {
+    fileharbor.Win32.create_file(wide(root), 0x80, 7, .None, 3, BACKUP_SEMANTICS, 0)
+}
+
+priv fn stamp(file: u64) -> Option<Stamp> needs { fileharbor.Win32 } {
+    let basic: [u64; 5] = [0; 5]
+    let standard: [u64; 3] = [0; 3]
+    if fileharbor.Win32.file_information(file, 0, mut basic, 40) == 0 { return .None }
+    if fileharbor.Win32.file_information(file, 1, mut standard, 24) == 0 { return .None }
+    let attributes = basic[4].to_u32()
+    // The word after both sizes holds the link count, the pending deletion and the directory flag.
+    if attributes & UNREADABLE != 0 || standard[2] >> 32 & 0xffff != 0 { return .None }
+    let allocated = Option<u64>.Some(standard[0])
+    if attributes & (0x200 | 0x800) != 0 {
+        let compressed: [u64; 2] = [0; 2]
+        let known = fileharbor.Win32.file_information(file, 8, mut compressed, 16) != 0
+        allocated = if known { .Some(compressed[0]) } else { .None }
+    }
+    .Some(Stamp { size: standard[1], allocated, created: basic[0], modified: basic[2], changed: basic[3], attributes })
+}
+
+priv fn matches_scan(now: Stamp, file: Candidate) -> bool {
+    now.size == file.size && (file.modified is .None || fileharbor.timestamp(now.modified) == file.modified)
+}
+
+/// Open a file for reading by its reference, which also proves that it is the scanned one.
+priv fn open(hint: u64, file: Candidate) -> Option<u64> needs { fileharbor.Win32 } {
+    let handle = fileharbor.Win32.open_file_by_id(hint, fileharbor.FileIdDescriptor { id: file.reference }, 0x8000_0000, 7, .None, REPARSE_NO_RECALL)
+    if handle == NO_HANDLE || handle == 0 { .None } else { .Some(handle) }
+}
+
+/// Hash `length` bytes from `offset` on. Fails when the file is shorter or cannot be read.
+priv fn hash_range(file: u64, hash: u64, offset: u64, length: u64, mut buffer: Vec<u8>, live: std.sync.Shared<std.sync.Atomic<u64>>, job: u64) needs { Windows } fails { Miss } {
+    if Windows.move_pointer(file, offset.to_i64(), .None, 0) == 0 { fail .Unavailable }
+    let left = length
+    while left > 0 {
+        if stopped(live, job) { fail .Stopped }
+        let read: u32 = 0
+        let want = std.num.min(left, buffer.len())
+        if Windows.read_file(file, mut buffer.view_of_mut(), want.to_u32(), mut read, .None) == 0 { fail .Unavailable }
+        if read == 0 { fail .Changed }
+        if Windows.hash_data(hash, buffer, read, 0) != 0 { fail .Unavailable }
+        left -= read.to_u64()
+    }
+}
+
+/// The SHA-256 of a file, or of its first and last bytes. `known` is what an earlier read saw.
+priv fn digest(
+    hint: u64,
+    file: Candidate,
+    sample: bool,
+    known: Option<Stamp>,
+    mut buffer: Vec<u8>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>, job: u64,
+) -> Read needs { Windows, fileharbor.Win32 } fails { Miss } {
+    let .Some(handle) = open(hint, file) else { fail .Unavailable }
+    defer close(handle)
+    let .Some(before) = stamp(handle) else { fail .Unavailable }
+    if known is .Some(earlier) { if before != earlier { fail .Changed } }
+    if known is .None && !matches_scan(before, file) { fail .Changed }
+    let hash: u64 = 0
+    // BCRYPT_SHA256_ALG_HANDLE
+    if Windows.hash_start(0x41, mut hash, .None, 0, .None, 0, 0) != 0 { fail .Unavailable }
+    defer close_hash(hash)
+    if sample && file.size > WHOLE {
+        hash_range(handle, hash, 0, SAMPLE, mut buffer, live, job)?
+        hash_range(handle, hash, file.size - SAMPLE, SAMPLE, mut buffer, live, job)?
+    } else {
+        hash_range(handle, hash, 0, file.size, mut buffer, live, job)?
+    }
+    let bytes: [u8; 32] = [0; 32]
+    if Windows.hash_finish(hash, mut bytes, 32, 0) != 0 { fail .Unavailable }
+    if stamp(handle) != .Some(before) { fail .Changed }
+    let words = Digest {
+        a: fileharbor.u64_at(bytes, 0)
+        b: fileharbor.u64_at(bytes, 8)
+        c: fileharbor.u64_at(bytes, 16)
+        d: fileharbor.u64_at(bytes, 24)
+    }
+    Read { file, stamp: before, digest: words }
+}
+
+priv fn close(handle: u64) needs { fileharbor.Win32 } { let _ = fileharbor.Win32.close_handle(handle) }
+
+priv fn close_hash(hash: u64) needs { Windows } { let _ = Windows.hash_close(hash) }
+
+/// Read files and group them by digest. Hard links of one file are read once.
+/// Returns `.None` when the user stopped the search.
+priv fn read_all(
+    hint: u64,
+    files: Vec<Read>,
+    sample: bool,
+    mut result: Duplicates,
+    mut buffer: Vec<u8>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>, job: u64,
+) -> Option<Vec<Vec<Read>>> needs { Windows, fileharbor.Win32 } {
+    let places: Map<Digest, u64> = Map.new()
+    let groups: Vec<Vec<Read>> = []
+    let links: Map<u64, Read> = Map.new()
+    for item in files {
+        if stopped(live, job) { return .None }
+        let read = item
+        if links.lookup(item.file.reference) is .Some(same) {
+            read = Read { file: item.file, stamp: same.stamp, digest: same.digest }
+        } else {
+            let known = if sample { Option<Stamp>.None } else { Option<Stamp>.Some(item.stamp) }
+            try { read = digest(hint, item.file, sample, known, mut buffer, live, job)? } catch {
+                Miss.Stopped => return .None
+                Miss.Changed => { result.changed += 1; continue }
+                Miss.Unavailable => { result.skipped += 1; continue }
+            }
+            links.insert(item.file.reference, read)
+        }
+        if places.lookup(read.digest) is .Some(place) { groups[place].push(read) } else {
+            places.insert(read.digest, groups.len())
+            groups.push([read])
+        }
+    }
+    .Some(move groups)
+}
+
+/// Different physical files in a group.
+priv fn physical(files: Vec<Read>) -> Vec<Read> {
+    let seen: Set<u64> = Set.new()
+    [read for read in files if seen.insert(read.file.reference)]
+}
+
+/// Find equal files. `root` is the drive, such as `C:\`. `.None` means that the search was stopped.
+pub fn find_duplicates(root: str, move from: Candidates, live: std.sync.Shared<std.sync.Atomic<u64>>, job: u64) -> Option<Duplicates> needs { Windows, fileharbor.Win32 } {
+    let Candidates { files, skipped, packed } = move from
+    let result = Duplicates { groups: [], files: 0, skipped, packed, changed: 0 }
+    let hint = volume_hint(root)
+    if hint == NO_HANDLE {
+        result.skipped += files.len()
+        return .Some(move result)
+    }
+    defer close(hint)
+    // Keep the order of the scan within one size.
+    files.sort_by { a, b => a.size.cmp(b.size) }
+    let buffer = Vec.zeroed_u8(CHUNK)
+    let nothing = Stamp { size: 0, allocated: .None, created: 0, modified: 0, changed: 0, attributes: 0 }
+    let empty = Digest { a: 0, b: 0, c: 0, d: 0 }
+    let start: u64 = 0
+    while start < files.len() {
+        if stopped(live, job) { return .None }
+        let size = files[start].size
+        let end = start + 1
+        while end < files.len() && files[end].size == size { end += 1 }
+        if end - start > 1 {
+            let peers = [Read { file: files[at], stamp: nothing, digest: empty } for at in start..end]
+            let .Some(samples) = read_all(hint, peers, true, mut result, mut buffer, live, job) else { return .None }
+            for alike in samples {
+                if physical(alike).len() < 2 { continue }
+                if size <= WHOLE {
+                    publish(hint, alike, mut result)
+                    continue
+                }
+                // Equal ends never prove that files are equal.
+                let .Some(equal) = read_all(hint, alike, false, mut result, mut buffer, live, job) else { return .None }
+                for group in equal { publish(hint, group, mut result) }
+            }
+        }
+        start = end
+    }
+    result.groups.sort_by { a, b =>
+        match compare_values(b.allocated, a.allocated) {
+            .Equal => b.size.cmp(a.size)
+            order => order
+        }
+    }
+    .Some(move result)
+}
+
+/// Check every file of a group once more, then add the group if it still has copies.
+priv fn publish(hint: u64, equal: Vec<Read>, mut result: Duplicates) needs { fileharbor.Win32 } {
+    if physical(equal).len() < 2 { return }
+    let current: Vec<Read> = []
+    for read in equal {
+        let .Some(handle) = open(hint, read.file) else {
+            result.skipped += 1
+            continue
+        }
+        let now = stamp(handle)
+        close(handle)
+        if now == .Some(read.stamp) { current.push(read) } else { result.changed += 1 }
+    }
+    let different = physical(current)
+    if different.len() < 2 { return }
+    let total: u64 = 0
+    let measured: u64 = 0
+    for read in different {
+        if read.stamp.allocated is .Some(bytes) {
+            total += bytes
+            measured += 1
+        }
+    }
+    result.files += current.len()
+    result.groups.push(Group {
+        files: [Copy { id: read.file.id, allocated: read.stamp.allocated } for read in current]
+        copies: different.len()
+        size: different[0].file.size
+        allocated: if measured == 0 { .None } else { .Some(total) }
+        partial: measured != different.len()
+    })
+}
+
+pub fn Duplicates.summary(result: Duplicates) -> str {
+    let text = "${result.groups.len()} duplicate groups · ${result.files} files · ${result.skipped + result.packed} skipped"
+    if result.packed != 0 { text.push(" (${result.packed} WOF)") }
+    if result.changed != 0 { text.push(" · ${result.changed} changed since the scan") }
+    text
+}

@@ -1,0 +1,218 @@
+namespace fileharbor
+
+priv const ROOT: u64 = (1 << 48) | ROOT_RECORD
+
+priv fn test_index() -> Index {
+    let index: Index = std.Default.default()
+    index.insert(ROOT_RECORD, Record { sequence: 1, directory: true, attributes: .Some(0) })
+    index
+}
+
+priv fn test_record(parent: u64, name: str) -> Record {
+    Record {
+        sequence: 1
+        links: 1
+        attributes: .Some(0)
+        logical: .Some(100)
+        allocated: .Some(4096)
+        names: [Name { parent, namespace_id: 1, text: wide(name) }]
+    }
+}
+
+/// Build a whole tree on a volume whose handle fails every query.
+priv fn build(move index: Index, selected: u64) -> Tree needs { Win32 } fails { ScanError } {
+    let volume = Handle { raw: 0 }
+    defer Handle.close(move volume)
+    index.resolve_extensions()?
+    let path = wide("X:\\")
+    let (tree, state) = Index.tree(move index, path, [88], selected, 0, volume)?
+    state.deduplicate(path, mut tree)?
+    state.aggregate(mut tree)?
+    tree
+}
+
+priv fn check_incomplete(tree: Tree, errors: u64) {
+    assert tree.errors == errors
+    assert tree.nodes[0].partial && tree.nodes[0].allocated_partial
+}
+
+priv fn test_tree() -> (Tree, BuildState) {
+    let tree = Tree { nodes: [], serial: 0, errors: 0, skipped: 0 }
+    let state: BuildState = std.Default.default()
+    state.add(mut tree, Node.new(wide("X:\\"), .None, true, .Some(0), .Some(0)), false)
+    (tree, state)
+}
+
+priv fn test_file(mut state: BuildState, mut tree: Tree, name: str) {
+    state.add(mut tree, Node.new(wide(name), .Some(0), false, .Some(64), .Some(4096)), false)
+}
+
+test "hardlink owner keeps the allocation and each link keeps its logical size" {
+    provide { Win32 } {
+        let (tree, state) = test_tree()
+        test_file(mut state, mut tree, "Żółć-💾")
+        test_file(mut state, mut tree, "alpha")
+        state.hardlinks.insert(99, [1, 2])
+        state.deduplicate(wide("X:\\"), mut tree)?
+        state.aggregate(mut tree)?
+        assert tree.nodes[0].logical == .Some(128)
+        assert tree.nodes[0].allocated == .Some(4096)
+        assert tree.nodes[0].files == 2
+        assert tree.nodes[1].allocated == .Some(0)
+        assert tree.nodes[1].hardlink_alias
+        assert tree.nodes[2].allocated == .Some(4096)
+    }
+}
+
+test "hardlink order uses invariant lowercase, then exact code points" {
+    provide { Win32 } {
+        let (tree, state) = test_tree()
+        test_file(mut state, mut tree, "ä")
+        test_file(mut state, mut tree, "Ä")
+        test_file(mut state, mut tree, "💾")
+        // U+E000, a private-use character that sorts above every surrogate unit.
+        state.add(mut tree, Node.new([0xe000], .Some(0), false, .Some(64), .Some(4096)), false)
+        state.add(mut tree, Node.new([0xd800], .Some(0), false, .Some(64), .Some(4096)), false)
+        test_file(mut state, mut tree, "😀")
+        state.hardlinks.insert(99, [1, 2])
+        state.hardlinks.insert(100, [3, 4])
+        state.hardlinks.insert(101, [5, 6])
+        state.deduplicate(wide("X:\\"), mut tree)?
+        assert tree.nodes[1].hardlink_alias
+        assert !tree.nodes[2].hardlink_alias
+        assert tree.nodes[3].hardlink_alias
+        assert !tree.nodes[4].hardlink_alias
+        assert !tree.nodes[5].hardlink_alias
+        assert tree.nodes[6].hardlink_alias
+        let unpaired: Vec<u16> = [0xd800]
+        assert tree.nodes[5].name == unpaired
+        let expected: Vec<u32> = [0xd800, 0x1f4be]
+        assert code_points([0xd800, 0xd83d, 0xdcbe]) == expected
+    }
+}
+
+test "hardlink order compares lowercase paths before exact ones" {
+    provide { Win32 } {
+        let (tree, state) = test_tree()
+        test_file(mut state, mut tree, "B")
+        test_file(mut state, mut tree, "a")
+        state.hardlinks.insert(99, [1, 2])
+        state.deduplicate(wide("X:\\"), mut tree)?
+        assert tree.nodes[1].hardlink_alias && !tree.nodes[2].hardlink_alias
+    }
+}
+
+test "skipped reparse directory has no allocation and marks its parent partial" {
+    let (tree, state) = test_tree()
+    let node = Node.new(wide("junction"), .Some(0), true, .Some(0), .None)
+    node.link = true
+    node.partial = true
+    state.add(mut tree, move node, true)
+    state.aggregate(mut tree)?
+    assert tree.nodes[0].partial && tree.nodes[0].allocated_partial
+    assert tree.nodes[0].logical == .Some(0)
+    assert tree.nodes[0].allocated.is_none()
+    assert tree.nodes[0].folders == 1
+    assert tree.nodes[1].children.is_empty()
+}
+
+priv fn folder_index(lost: Vec<u64>) -> Index {
+    let index = test_index()
+    index.insert(RESERVED, Record { directory: true, ..test_record(ROOT, "folder") })
+    index.insert(RESERVED + 1, test_record((1 << 48) | RESERVED, "file"))
+    for ordinal in lost { index.lose_record(ordinal) }
+    index
+}
+
+test "lost records mark the selected root incomplete and keep other files" {
+    provide { Win32 } {
+        let roots: Vec<u64> = [ROOT, (1 << 48) | RESERVED]
+        for selected in roots {
+            // A damaged reserved record cannot hide an item in the tree.
+            let complete = build(folder_index([8]), selected)?
+            assert complete.errors == 0
+            assert !complete.nodes[0].partial && !complete.nodes[0].allocated_partial
+
+            let tree = build(folder_index([40, 41]), selected)?
+            check_incomplete(tree, 2)
+            assert tree.nodes[0].logical == .Some(100)
+            assert tree.nodes[0].allocated == .Some(4096)
+            assert tree.nodes[0].files == 1
+            let last = tree.nodes.len() - 1
+            assert !tree.nodes[last].partial && !tree.nodes[last].allocated_partial
+        }
+    }
+}
+
+test "unknown data stays in the tree as a partial file when Windows cannot read it" {
+    provide { Win32 } {
+        let index = test_index()
+        index.insert(RESERVED, test_record(ROOT, "good"))
+        index.insert(RESERVED + 1, Record { logical: .None, allocated: .None, ..test_record(ROOT, "unknown") })
+        let tree = build(move index, ROOT)?
+        check_incomplete(tree, 1)
+        assert tree.nodes[0].files == 2
+        assert tree.nodes[0].logical == .Some(100)
+        assert !tree.nodes[1].partial
+        assert tree.nodes[2].partial && tree.nodes[2].allocated_partial
+        assert tree.nodes[2].logical.is_none()
+    }
+}
+
+test "file in a folder created during the scan leaves an incomplete tree" {
+    provide { Win32 } {
+        let index = test_index()
+        index.insert(RESERVED, test_record(ROOT, "file"))
+        // The folder reused a record that had already been passed.
+        index.insert(RESERVED + 2, test_record((2 << 48) | (RESERVED + 1), "new"))
+        let tree = build(move index, ROOT)?
+        check_incomplete(tree, 1)
+        assert tree.nodes[0].files == 1
+    }
+}
+
+priv const BASE: u64 = (1 << 48) | RESERVED
+
+priv const EXTENSION: u64 = (1 << 48) | (RESERVED + 1)
+
+priv fn listed_file(move targets: Vec<u64>) -> Record {
+    Record { has_list: true, extensions: .Some(move targets), ..test_record(ROOT, "file") }
+}
+
+priv fn stale_extension() -> Record { Record { base: BASE, ..test_record(ROOT, "stale") } }
+
+priv fn check_one_error(move index: Index, files: u64) needs { Win32 } fails { ScanError } {
+    let tree = build(move index, ROOT)?
+    check_incomplete(tree, 1)
+    assert tree.nodes[0].files == files
+}
+
+test "inconsistent extensions and names leave an incomplete tree" {
+    provide { Win32 } {
+        let missing_extension = test_index()
+        missing_extension.insert(RESERVED, listed_file([BASE, EXTENSION]))
+        check_one_error(move missing_extension, 1)?
+        let missing_base = test_index()
+        missing_base.insert(RESERVED + 1, stale_extension())
+        check_one_error(move missing_base, 0)?
+        let base_without_list = test_index()
+        base_without_list.insert(RESERVED, test_record(ROOT, "file"))
+        base_without_list.insert(RESERVED + 1, stale_extension())
+        check_one_error(move base_without_list, 1)?
+        let unlisted_extension = test_index()
+        unlisted_extension.insert(RESERVED, listed_file([BASE]))
+        unlisted_extension.insert(RESERVED + 1, stale_extension())
+        check_one_error(move unlisted_extension, 1)?
+        let invalid_name = test_index()
+        invalid_name.insert(RESERVED, test_record(ROOT, "file:stream"))
+        check_one_error(move invalid_name, 0)?
+
+        let consistent = test_index()
+        consistent.insert(RESERVED, Record { links: 2, logical: .None, allocated: .None, ..listed_file([BASE, EXTENSION]) })
+        consistent.insert(RESERVED + 1, stale_extension())
+        let tree = build(move consistent, ROOT)?
+        assert tree.errors == 0 && tree.nodes[0].files == 2
+        assert tree.nodes[0].allocated == .Some(4096)
+        assert !tree.nodes[0].partial && !tree.nodes[0].allocated_partial
+    }
+}

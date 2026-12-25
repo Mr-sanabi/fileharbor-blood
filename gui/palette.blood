@@ -1,0 +1,241 @@
+/// Colours of the Blood edition: the main application's roles with a black and red palette.
+namespace fileharbor.gui
+
+/// Every colour is 0xRRGGBB.
+@derive(Copy)
+pub struct Palette {
+    pub window: u32
+    pub bar: u32
+    pub bar_line: u32
+    pub header: u32
+    pub header_line: u32
+    pub header_text: u32
+    pub header_sorted: u32
+    pub status: u32
+    pub status_text: u32
+    pub status_dim: u32
+    pub status_line: u32
+    pub text: u32
+    pub secondary: u32
+    pub muted: u32
+    pub disabled: u32
+    pub accent: u32
+    pub accent_hover: u32
+    pub on_accent: u32
+    pub button: u32
+    pub button_hover: u32
+    pub button_pressed: u32
+    pub button_line: u32
+    pub tab_active: u32
+    pub tab_hover: u32
+    pub tab_text: u32
+    pub input: u32
+    pub input_line: u32
+    pub input_text: u32
+    pub placeholder: u32
+    pub crumb_separator: u32
+    pub crumb_last: u32
+    pub name_bar: u32
+    pub name_bar_open: u32
+    pub box_line: u32
+    pub box_track: u32
+    pub box_text: u32
+    pub gradient_light: u32
+    pub gradient_deep: u32
+    pub selected: u32
+    pub row_hover: u32
+    pub card: u32
+    pub card_hover: u32
+    pub card_line: u32
+    pub card_border: u32
+    pub track: u32
+    pub full: u32
+    pub filling: u32
+    pub link: u32
+    pub recent_line: u32
+    pub recent_text: u32
+    pub recent_date: u32
+    pub banner: u32
+    pub banner_line: u32
+    pub banner_text: u32
+    pub banner_icon: u32
+    pub banner_button: u32
+    pub banner_button_line: u32
+    pub banner_close: u32
+    pub stop: u32
+    pub stop_line: u32
+    pub stop_text: u32
+    pub progress_track: u32
+    pub folder_back: u32
+    pub folder_front: u32
+    pub open_folder: u32
+    pub file_body: u32
+    pub file_fold: u32
+    pub drive_body: u32
+    pub drive_edge: u32
+    pub drive_led: u32
+    pub chevron: u32
+    pub dropdown: u32
+    pub icon: u32
+    pub usage: u32
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        window: 0x0e0e0e
+        bar: 0x151515
+        bar_line: 0x222222
+        header: 0x171717
+        header_line: 0x222222
+        header_text: 0xb4b4b4
+        header_sorted: 0xffffff
+        status: 0x121212
+        status_text: 0xb0b0b0
+        status_dim: 0x8a8a8a
+        status_line: 0x2c2c2c
+        text: 0xe4e4e4
+        secondary: 0x8a8a8a
+        muted: 0xa8a8a8
+        disabled: 0x6a6a6a
+        accent: 0xe5484d
+        accent_hover: 0xf05f64
+        on_accent: 0xffffff
+        button: 0x1d1d1d
+        button_hover: 0x272727
+        button_pressed: 0x2f2f2f
+        button_line: 0x2c2c2c
+        tab_active: 0x333333
+        tab_hover: 0x222222
+        tab_text: 0xb8b8b8
+        input: 0x0e0e0e
+        input_line: 0x333333
+        input_text: 0xd6d6d6
+        placeholder: 0x7a7a7a
+        crumb_separator: 0x666666
+        crumb_last: 0xffffff
+        name_bar: 0x3b3637
+        name_bar_open: 0x544b4d
+        box_line: 0x4a4243
+        box_track: 0x1c1c1c
+        box_text: 0xffffff
+        gradient_light: 0xe0707c
+        gradient_deep: 0xa3132b
+        selected: 0x3a2629
+        row_hover: 0x191717
+        card: 0x141414
+        card_hover: 0x1c1919
+        card_line: 0x222222
+        card_border: 0x2c2c2c
+        track: 0x1c1c1c
+        full: 0xff6b5e
+        filling: 0xe0a44a
+        link: 0xff8a93
+        recent_line: 0x222222
+        recent_text: 0xd6d6d6
+        recent_date: 0x7f7f7f
+        banner: 0x2a2416
+        banner_line: 0x4a3d1c
+        banner_text: 0xe8d6a8
+        banner_icon: 0xe0a44a
+        banner_button: 0x3a3020
+        banner_button_line: 0x5a4a26
+        banner_close: 0xc9b98f
+        stop: 0x3a2522
+        stop_line: 0x6b3a32
+        stop_text: 0xf2c1b8
+        progress_track: 0x1a1a1a
+        folder_back: 0xc9962b
+        folder_front: 0xf2c14e
+        open_folder: 0xe3b341
+        file_body: 0xe8e8e8
+        file_fold: 0x9aa0a6
+        drive_body: 0x34363a
+        drive_edge: 0x8f8f94
+        drive_led: 0x7fd37f
+        chevron: 0xa0a0a0
+        dropdown: 0xaaaaaa
+        icon: 0xbbbbbb
+        usage: 0x8a8f98
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    Palette {
+        window: 0xf7f7f7
+        bar: 0xeeeeee
+        bar_line: 0xdcdcdc
+        header: 0xf0f0f0
+        header_line: 0xd4d4d4
+        header_text: 0x555555
+        header_sorted: 0x000000
+        status: 0xebebeb
+        status_text: 0x4a4a4a
+        status_dim: 0x6e6e6e
+        status_line: 0xd0d0d0
+        text: 0x1e1e1e
+        secondary: 0x6e6e6e
+        muted: 0x5c5c5c
+        disabled: 0xa0a0a0
+        accent: 0xd13a41
+        accent_hover: 0xde555b
+        on_accent: 0xffffff
+        button: 0xffffff
+        button_hover: 0xf2f2f2
+        button_pressed: 0xe6e6e6
+        button_line: 0xcfcfcf
+        tab_active: 0xdcdcdc
+        tab_hover: 0xe6e6e6
+        tab_text: 0x444444
+        input: 0xffffff
+        input_line: 0xcfcfcf
+        input_text: 0x2a2a2a
+        placeholder: 0x8a8a8a
+        crumb_separator: 0x9a9a9a
+        crumb_last: 0x000000
+        name_bar: 0xe3dcdd
+        name_bar_open: 0xd3c7c9
+        box_line: 0xa8a8a8
+        box_track: 0xf2f2f2
+        box_text: 0x000000
+        gradient_light: 0xf2a7ae
+        gradient_deep: 0xe2606c
+        selected: 0xf6d9dc
+        row_hover: 0xf1eded
+        card: 0xffffff
+        card_hover: 0xfbf3f3
+        card_line: 0xe4e4e4
+        card_border: 0xdadada
+        track: 0xe2e2e2
+        full: 0xd9483b
+        filling: 0xe0a44a
+        link: 0xb3202d
+        recent_line: 0xe2e2e2
+        recent_text: 0x2a2a2a
+        recent_date: 0x7a7a7a
+        banner: 0xfff4dc
+        banner_line: 0xe8cf91
+        banner_text: 0x5a4410
+        banner_icon: 0xc07f12
+        banner_button: 0xffe9b8
+        banner_button_line: 0xd9b664
+        banner_close: 0x7a6430
+        stop: 0xfbe3df
+        stop_line: 0xe0a196
+        stop_text: 0x8a2a1c
+        progress_track: 0xe0e0e0
+        folder_back: 0xc9962b
+        folder_front: 0xf2c14e
+        open_folder: 0xe3b341
+        file_body: 0xc8c8ca
+        file_fold: 0x737376
+        drive_body: 0xdcdcde
+        drive_edge: 0x77777c
+        drive_led: 0x3fa33f
+        chevron: 0x6a6a6a
+        dropdown: 0x6a6a6a
+        icon: 0x555555
+        usage: 0x8a8f98
+    }
+}
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }

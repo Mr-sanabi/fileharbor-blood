@@ -1,0 +1,1 @@
+{"equal":true,"differences":0,"nodes":[120423,120423],"header":{"scanner":"MFT","reader":"ioctl","errors":0,"skipped":0},"files":120001,"folders":422,"aliases":0,"partial":0,"unknown_sizes":0}

@@ -1,0 +1,164 @@
+/// The parts that every screen is built from: icons, buttons, texts and menus.
+namespace fileharbor.gui
+
+/// Everything the drawing code needs besides the state.
+pub struct Art {
+    pub colors: Palette
+    /// The uploaded icons, in the order of `USES`.
+    pub images: Vec<ui.ImageId>
+}
+
+@derive(Copy, Eq)
+pub enum Look { Standard, Primary, Stop, Tab, Banner, Close }
+
+pub struct Button {
+    pub label: str = ""
+    pub icon: Option<(Icon, u64)> = .None
+    pub look: Look = .Standard
+    pub enabled: bool = true
+    pub active: bool = false
+    pub dropdown: bool = false
+    pub width: ui.Sizing = .Hug
+    pub height: f32 = 28.0
+    pub min_width: f32 = 0.0
+}
+
+pub fn regular() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+
+pub fn semibold(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_SEMIBOLD) }
+
+pub fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+pub fn filled(mut v: ui.View<Msg>, color: u32) -> ui.StyleId { v.style(ui.Style { bg: .Some(ink(color)) }) }
+
+/// A style for one line of text.
+pub fn lettering(mut v: ui.View<Msg>, color: u32, font: ui.Font, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink(color)), font, text_align: .Some(align) })
+}
+
+/// One line of text for a row that centres its cells. A box with room for two lines would put
+/// the text at its top.
+pub fn caption(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, style: ui.StyleId) {
+    v.text_box(key, text, width, fixed(18.0), style)
+}
+
+pub fn draw_icon(mut v: ui.View<Msg>, art: Art, key: str, icon: Icon, size: u64, opacity: f32) {
+    let image = ui.ImageId.none()
+    for at in 0..USES.len() {
+        if USES[at].0 == icon && USES[at].1 == size && at < art.images.len() { image = art.images[at] }
+    }
+    let side = size.to_f32()
+    if image.is_none() {
+        v.spacer(key, fixed(side), fixed(side))
+        return
+    }
+    let style = v.style(ui.Style { opacity })
+    v.image_styled(key, ui.Size { w: side, h: side }, image, style)
+}
+
+priv fn button_style(colors: Palette, spec: Button) -> ui.Style {
+    let look = if spec.look == .Primary && !spec.enabled { Look.Standard } else { spec.look }
+    let (fill, hover, pressed, border, text) = match look {
+        .Standard => (colors.button, colors.button_hover, colors.button_pressed, colors.button_line, colors.text)
+        .Primary => (colors.accent, colors.accent_hover, colors.accent_hover, colors.accent, colors.on_accent)
+        .Stop => (colors.stop, colors.stop, colors.stop, colors.stop_line, colors.stop_text)
+        .Tab => {
+            let fill = if spec.active { colors.tab_active } else { colors.bar }
+            let hover = if spec.active { fill } else { colors.tab_hover }
+            (fill, hover, hover, fill, if spec.active { colors.crumb_last } else { colors.tab_text })
+        }
+        .Banner => (colors.banner_button, colors.banner_button_line, colors.banner_button_line, colors.banner_button_line, colors.banner_text)
+        .Close => (colors.banner, colors.banner_button, colors.banner_button, colors.banner, colors.banner_close)
+    }
+    let shown = if spec.enabled { text } else { colors.disabled }
+    let style = ui.Style { bg: .Some(ink(fill)), radius: 4.0, color: .Some(ink(shown)), font: if look == .Primary { semibold(12.0) } else { regular() } }
+    if border != fill {
+        style.border_w = 1.0
+        style.border = .Some(ink(border))
+    }
+    if spec.enabled {
+        style.hover_bg = .Some(ink(hover))
+        style.pressed_bg = .Some(ink(pressed))
+    }
+    style
+}
+
+pub fn button(mut v: ui.View<Msg>, art: Art, key: str, spec: Button, move msg: Msg) {
+    let look = button_style(art.colors, spec)
+    let text = v.style(ui.Style { color: look.color, font: look.font })
+    let style = v.style(look)
+    let side: f32 = if spec.label == "" { 0.0 } else { 10.0 }
+    v.row(key, ui.Box { style, w: spec.width, h: fixed(spec.height), min_w: spec.min_width, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(side, 0.0) }) { mut v =>
+        if spec.icon is .Some(icon) { draw_icon(mut v, art, "icon", icon.0, icon.1, if spec.enabled { 1.0 } else { 0.4 }) }
+        if spec.label != "" { caption(mut v, "label", spec.label, .Hug, text) }
+        if spec.dropdown { draw_icon(mut v, art, "dropdown", .Dropdown, 10, 1.0) }
+    }
+    if spec.enabled { v.on_click(move msg) }
+}
+
+/// The width that `button` takes for a tab with this label.
+pub fn tab_width(mut v: ui.View<Msg>, label: str, icon: f32) -> f32 {
+    let extra: f32 = if icon > 0.0 { icon + 6.0 } else { 0.0 }
+    v.measure_text(label, regular()) + 20.0 + extra
+}
+
+pub struct Item {
+    pub label: str
+    pub checked: bool = false
+    pub enabled: bool = true
+    pub line: bool = false
+    pub msg: Msg = .CloseMenu
+}
+
+/// A menu at a point of the window. A click outside closes it.
+pub fn popup(mut v: ui.View<Msg>, colors: Palette, x: f32, y: f32, width: f32, items: Vec<Item>) {
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("menu", ui.Box { style: cover, w: .Fill, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(.CloseMenu)
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: insets(x, y, 0.0, 0.0) }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, bg: .Some(ink(colors.button)), border_w: 1.0, border: .Some(ink(colors.input_line)), radius: 6.0,
+                shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.35,
+            })
+            v.col("panel", ui.Box { style: panel, w: fixed(width), h: .Hug, pad: ui.Insets.all(5.0) }) { mut v =>
+                for at in 0..items.len() { menu_item(mut v, colors, at, items[at]) }
+            }
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, colors: Palette, at: u64, item: Item) {
+    if item.line {
+        v.col_ix(at, ui.Box { h: fixed(9.0), pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            let line = filled(mut v, colors.button_line)
+            v.rect("line", ui.Box { style: line, h: fixed(1.0) })
+        }
+        return
+    }
+    let look = ui.Style { radius: 4.0, bg: .Some(ink(colors.button)) }
+    if item.enabled { look.hover_bg = .Some(ink(colors.tab_active)) }
+    let style = v.style(look)
+    let text = lettering(mut v, if item.enabled { colors.text } else { colors.disabled }, regular(), .Left)
+    v.row_ix(at, ui.Box { style, h: fixed(26.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        caption(mut v, "check", if item.checked { "✓" } else { "" }, fixed(20.0), text)
+        caption(mut v, "label", item.label, .Fill, text)
+    }
+    if item.enabled { v.on_click(item.msg.clone()) }
+}
+
+/// Cut the folders of a long path, so that the file name stays visible.
+pub fn short_path(path: str, width: f32) -> str {
+    let room = std.num.max(width / 6.4, 8.0).to_u64()
+    let letters = std.utf16.utf8_to_utf16(path)
+    if letters.len() <= room { return path.clone() }
+    let slash = letters.len()
+    while slash > 0 && letters[slash - 1] != '\\' { slash -= 1 }
+    let name = letters.len() - std.num.min(slash, letters.len())
+    if slash == 0 || name + 5 >= room { return path.clone() }
+    "${readable(letters[..room - name - 2])}…\\${readable(letters[slash..])}"
+}

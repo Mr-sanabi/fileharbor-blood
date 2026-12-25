@@ -1,0 +1,53 @@
+namespace fileharbor.gui
+
+test "recent scans survive a round trip and skip damaged lines" {
+    let text = "5\t100\tC:\\a\nbroken\n6\tx\tC:\\b\n7\t200\tC:\\кот\n"
+    let list = parse_recent(text)
+    assert list.len() == 2
+    assert list[1].path == r"C:\кот" && list[1].size == 7 && list[1].time == 200
+    assert format_recent(list) == "5\t100\tC:\\a\n7\t200\tC:\\кот\n"
+}
+
+test "a repeated scan moves to the front of five" {
+    provide { fileharbor.Win32 } {
+        let list: Vec<Recent> = []
+        for at in 0..6u64 { remember(mut list, Recent { path: "C:\\$at", size: at, time: at }) }
+        remember(mut list, Recent { path: r"c:\3", size: 9, time: 9 })
+        assert std.text.join([entry.path.clone() for entry in list], "|") == r"c:\3|C:\5|C:\4|C:\2|C:\1"
+    }
+}
+
+test "dates are local calendar days" {
+    provide { Windows } {
+        assert local_date(0) == ""
+        // Noon UTC is the same day in every time zone within 11 hours.
+        assert local_date(minutes(.Some(1_781_524_800_000))) == "15.06.2026"
+        assert when(1_781_524_800, 1_781_524_800) == "Today"
+        assert when(1_781_524_800, 1_781_524_800 + 86_400) == "Yesterday"
+        assert when(1_781_524_800, 1_781_524_800 + 3 * 86_400) == "15.06.2026"
+    }
+}
+
+test "an argument keeps its last backslash" {
+    assert quoted(r"D:\") == "\"D:\\\\\""
+    assert quoted(r"D:\my files") == "\"D:\\my files\""
+}
+
+test "only folders on local drives can be scanned" {
+    provide { Windows, fileharbor.Win32 } {
+        assert scan_location(r"C:\Windows", true) == .Ok(r"C:\Windows")
+        assert scan_location(r" C:\ ", true) == .Ok(r"C:\")
+        assert scan_location("steam", true) is .Err(_)
+        assert scan_location(r"\\server\share", true) is .Err(_)
+        let .Err(file) = scan_location(r"C:\Windows\explorer.exe", true) else { assert false; return }
+        assert file.contains("points to a file")
+        let .Err(missing) = scan_location(r"C:\no such folder", true) else { assert false; return }
+        assert missing.contains("could not be found")
+    }
+}
+
+test "scan errors read as advice" {
+    assert scan_message("Read-only NTFS open failed: Windows error (os error 5)").starts_with("Access was denied")
+    assert scan_message("MFT geometry changed during enumeration").starts_with("The drive changed")
+    assert scan_message("anything else").starts_with("The scan could not finish")
+}

@@ -1,0 +1,302 @@
+/// The table with the tree, or with the files that a search found. Only visible rows are drawn.
+namespace fileharbor.gui
+
+pub fn table_body() -> ui.Id { ui.key("window").child("content").child("table").child("body").child("rows") }
+
+priv const THUMB: f32 = 12.0
+
+/// The widths of the tree columns in display order. A hidden column has none. The name gives up
+/// room in a narrow window, as the table does not scroll sideways.
+pub fn tree_widths(app: App, window: f32) -> [f32; 7] {
+    let widths = app.widths
+    let others: f32 = 0.0
+    for at in 1..7 {
+        if app.hidden & bit(TITLES[at].0) != 0 { widths[at] = 0.0 }
+        others += widths[at]
+    }
+    widths[0] = std.num.max(std.num.min(widths[0], window - others - THUMB), 160.0)
+    widths
+}
+
+priv const RESULTS: [(str, f32); 6] = [("Path", 0.0), ("Size", 92.0), ("Allocated", 92.0), ("Group", 64.0), ("Copies", 64.0), ("Group allocated", 110.0)]
+
+priv fn result_width(at: u64, columns: u64, window: f32) -> f32 {
+    if at > 0 { return RESULTS[at].1 }
+    let others: f32 = 0.0
+    for other in 1..columns { others += RESULTS[other].1 }
+    std.num.max(window - others - 18.0, 160.0)
+}
+
+pub fn table(mut v: ui.View<Msg>, app: App, art: Art) needs { Windows } {
+    let window = v.width()
+    let widths = tree_widths(app, window)
+    v.col("table", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if app.results is .Some(results) && !app.scanning() {
+            result_header(mut v, art.colors, if results.tab == .Duplicates { 6 } else { 3 }, window)
+        } else {
+            tree_header(mut v, app, art.colors, widths)
+        }
+        let height = app.body()
+        let rows = app.count()
+        let end = std.num.min(app.top + (height / ROW).to_u64() + 1, rows)
+        let scrolls = rows > app.page()
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let clip = v.style(ui.Style { clip_children: true, bg: .Some(ink(art.colors.window)) })
+            v.col("rows", ui.Box { style: clip, w: .Fill, h: .Fill }) { mut v =>
+                if app.results is .Some(results) {
+                    for at in app.top..end { result_row(mut v, app, art, results, at, window) }
+                } else if app.view is .Some(view) {
+                    let look = Looks.new(mut v, art.colors)
+                    for at in app.top..end { tree_row(mut v, app, art, look, view, at, widths) }
+                }
+            }
+            v.on_input { move event => row_input(app, widths[0], move event) }
+            if scrolls { scrollbar(mut v, app, art.colors, height) }
+        }
+    }
+}
+
+/// Which row the pointer is on, and what the wheel and the keys do.
+priv fn row_input(app: App, name_width: f32, move event: ui.InputEvent) -> ui.Reply<Msg> {
+    let row = app.top + std.num.max(event.y / ROW, 0.0).to_u64()
+    match event.kind {
+        .Down { button: .Left, clicks } => {
+            let chevron = false
+            if app.results.is_none() && app.view is .Some(view) && row < view.rows.len() {
+                let left = 6.0 + 16.0 * view.rows[row].depth.to_f32()
+                chevron = event.x >= left && event.x < left + 14.0 && event.x < name_width && view.expandable(view.rows[row])
+            }
+            .Send(.Press { row, chevron, clicks })
+        }
+        .Move => {
+            let now: Option<u64> = if row < app.count() && event.y >= 0.0 { .Some(row) } else { .None }
+            if now == app.hover { .Pass } else { .Send(.Hover { row: now }) }
+        }
+        .Leave => if app.hover.is_none() { .Pass } else { .Send(.Hover { row: .None }) }
+        .Wheel { dy, .. } => {
+            // A notch is 24 points and moves three rows.
+            let rows = (dy / 8.0).to_i64()
+            if rows == 0 { rows = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 } }
+            .Send(.Wheel { rows })
+        }
+        .Key { key, .. } => match key {
+            .Up | .Down | .Left | .Right | .PageUp | .PageDown | .Home | .End | .Enter => .Send(.Key { key })
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn scrollbar(mut v: ui.View<Msg>, app: App, colors: Palette, height: f32) {
+    let rows = app.count().to_f32()
+    let size = std.num.max(height * app.page().to_f32() / rows, 28.0)
+    let room = std.num.max(height - size, 1.0)
+    let last = std.num.max(app.last_top(), 1).to_f32()
+    let at = room * app.top.to_f32() / last
+    let track = filled(mut v, colors.window)
+    let thumb = v.style(ui.Style { bg: .Some(ink(colors.name_bar_open)), hover_bg: .Some(ink(colors.disabled)), radius: 3.0, inherit_hover: true })
+    v.col("scroll", ui.Box { style: track, w: fixed(THUMB), h: .Fill, pad: insets(3.0, at, 3.0, 0.0) }) { mut v =>
+        v.rect("thumb", ui.Box { style: thumb, w: .Fill, h: fixed(size) })
+    }
+    v.on_drag { event =>
+        let y = event.y - event.rect.y
+        match event.kind {
+            .Start => if y >= at && y <= at + size { .Some(.Grab { grip: y - at }) } else { .Some(.Top { row: (y - size / 2.0) / room * last }) }
+            .Move => .Some(.Top { row: (y - app.grip) / room * last })
+            _ => .None
+        }
+    }
+}
+
+priv fn header_cell(mut v: ui.View<Msg>, colors: Palette, at: u64, text: str, width: f32, align: ui.TextAlign, sorted: bool, column: Option<Column>) {
+    let style = lettering(mut v, if sorted { colors.header_sorted } else { colors.header_text }, regular(), align)
+    let line = filled(mut v, colors.header_line)
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack_ix(at, ui.Box { w: fixed(width), h: .Fill }) { mut v =>
+        v.row("cell", ui.Box { align: .Center, w: .Fill, h: .Fill, pad: insets(if at == 0 { 10.0 } else { 6.0 }, 0.0, 7.0, 0.0) }) { mut v => caption(mut v, "text", text, .Fill, style) }
+        if column is .Some(target) { v.on_click(.Sort { column: target }) }
+        v.row("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.row("grip", ui.Box { style: clear, w: fixed(5.0), h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { style: line, w: fixed(1.0), h: .Fill }) }
+            if column is .Some(target) {
+                v.on_drag { event => if event.kind == .Move { .Some(.Width { column: target, width: event.x - event.rect.x + width }) } else { .None } }
+            }
+        }
+    }
+}
+
+priv fn aligned(column: Column) -> ui.TextAlign {
+    match column {
+        .Name | .Modified => .Left
+        .Share => .Center
+        _ => .Right
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, colors: Palette, cells: |mut ui.View<Msg>| -> ()) {
+    let bar = filled(mut v, colors.header)
+    let line = filled(mut v, colors.header_line)
+    v.row("header", ui.Box { style: bar, h: fixed(HEADER - 1.0) }) { mut v => cells(mut v) }
+    v.rect("header line", ui.Box { style: line, h: fixed(1.0) })
+}
+
+priv fn tree_header(mut v: ui.View<Msg>, app: App, colors: Palette, widths: [f32; 7]) {
+    let order = if app.view is .Some(view) { view.order } else { Order { column: .Allocated, descending: true } }
+    header(mut v, colors) { mut v =>
+        for at in 0..TITLES.len() {
+            if widths[at] == 0.0 { continue }
+            let (column, title, _) = TITLES[at]
+            let sorted = order.column == column
+            let text = if !sorted { title.clone() } else if order.descending { "$title ↓" } else { "$title ↑" }
+            header_cell(mut v, colors, at, text, widths[at], aligned(column), sorted, if app.view.is_some() && !app.scanning() { .Some(column) } else { .None })
+        }
+    }
+}
+
+priv fn result_header(mut v: ui.View<Msg>, colors: Palette, columns: u64, window: f32) {
+    header(mut v, colors) { mut v =>
+        for at in 0..columns {
+            header_cell(mut v, colors, at, RESULTS[at].0, result_width(at, columns, window), if at == 0 { .Left } else { .Right }, false, .None)
+        }
+    }
+}
+
+/// The styles that all tree rows share.
+@derive(Copy)
+priv struct Looks {
+    name: (ui.StyleId, ui.StyleId)
+    share: (ui.StyleId, ui.StyleId)
+    left: (ui.StyleId, ui.StyleId)
+    center: (ui.StyleId, ui.StyleId)
+    right: (ui.StyleId, ui.StyleId)
+    bar: (ui.StyleId, ui.StyleId)
+    frame: ui.StyleId
+    light: ui.StyleId
+}
+
+priv fn Looks.new(mut v: ui.View<Msg>, colors: Palette) -> Looks {
+    let bold = semibold(12.0)
+    // Light text looks thinner on the bars than on the dark window.
+    let heavy = ui.Font.sized(12.0, ui.FACE_BOLD)
+    Looks {
+        name: (lettering(mut v, colors.text, regular(), .Left), lettering(mut v, colors.text, heavy, .Left))
+        share: (lettering(mut v, colors.text, regular(), .Right), lettering(mut v, colors.text, heavy, .Right))
+        left: (lettering(mut v, colors.text, regular(), .Left), lettering(mut v, colors.text, bold, .Left))
+        center: (lettering(mut v, colors.box_text, regular(), .Center), lettering(mut v, colors.box_text, heavy, .Center))
+        right: (lettering(mut v, colors.text, regular(), .Right), lettering(mut v, colors.text, bold, .Right))
+        bar: (filled(mut v, colors.name_bar), filled(mut v, colors.name_bar_open))
+        frame: v.style(ui.Style { bg: .Some(ink(colors.box_track)), border_w: 1.0, border: .Some(ink(colors.box_line)) })
+        light: filled(mut v, colors.gradient_light)
+    }
+}
+
+priv fn pick(pair: (ui.StyleId, ui.StyleId), open: bool) -> ui.StyleId { if open { pair.1 } else { pair.0 } }
+
+priv fn row_color(app: App, colors: Palette, at: u64) -> u32 {
+    if at == app.selected { colors.selected } else if app.hover == .Some(at) { colors.row_hover } else { colors.window }
+}
+
+priv fn tree_row(mut v: ui.View<Msg>, app: App, art: Art, look: Looks, view: View, at: u64, widths: [f32; 7]) needs { Windows } {
+    let row = view.rows[at]
+    let open = row.expanded
+    let fraction = view.fraction(row)
+    let share = if fraction is .Some(value) { percent(value) } else { "—" }
+    let background = filled(mut v, row_color(app, art.colors, at))
+    v.row_ix(at, ui.Box { style: background, w: .Hug, h: fixed(ROW) }) { mut v =>
+        for column in 0..TITLES.len() {
+            let width = widths[column]
+            if width == 0.0 { continue }
+            match TITLES[column].0 {
+                .Name => name_cell(mut v, art, look, view, row, width, fraction, share)
+                .Share => share_cell(mut v, art.colors, look, width, fraction, share, open)
+                .Modified => v.row("modified", ui.Box { align: .Center, w: fixed(width), h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    caption(mut v, "text", local_date(view.changed(row)), .Fill, pick(look.left, open))
+                }
+                kind => v.row_at("number", column, ui.Box { align: .Center, w: fixed(width), h: .Fill, pad: insets(2.0, 0.0, 6.0, 0.0) }) { mut v =>
+                    caption(mut v, "text", view.number(row, kind), .Fill, pick(look.right, open))
+                }
+            }
+        }
+    }
+}
+
+priv fn row_icon(view: View, row: Row) -> Icon {
+    if row.files || !view.tree.nodes[row.node].directory { return .File }
+    if row.node == 0 && view.root.len() <= 3 { .Drive } else { .Folder }
+}
+
+priv fn name_cell(mut v: ui.View<Msg>, art: Art, look: Looks, view: View, row: Row, width: f32, fraction: Option<f64>, share: str) {
+    let indent = 6.0 + 16.0 * std.num.min(row.depth, 1024).to_f32()
+    v.row("name", ui.Box { w: fixed(width), h: .Fill, align: .Center, pad: insets(std.num.min(indent, width), 0.0, 0.0, 0.0) }) { mut v =>
+        v.row("chevron", ui.Box { w: fixed(14.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if view.expandable(row) { draw_icon(mut v, art, "icon", if row.expanded { .ChevronDown } else { .ChevronRight }, 10, 1.0) }
+        }
+        draw_icon(mut v, art, "icon", row_icon(view, row), 19, 1.0)
+        v.spacer("after icon", fixed(4.0), .Fill)
+        // The bar stands behind the share and the name.
+        let room = width - indent - 14.0 - 23.0 - 4.0
+        if room <= 0.0 { return }
+        v.stack("bar", ui.Box { w: fixed(room), h: fixed(ROW - 4.0) }) { mut v =>
+            if fraction is .Some(value) {
+                let length = std.num.max((room.to_f64() * std.num.clamp(value, 0.0, 1.0)).to_f32(), 2.0)
+                v.rect("fill", ui.Box { style: pick(look.bar, row.expanded), w: fixed(length), h: .Fill })
+            }
+            v.row("texts", ui.Box { align: .Center, w: .Fill, h: .Fill }) { mut v =>
+                caption(mut v, "share", share, fixed(52.0), pick(look.share, row.expanded))
+                v.spacer("gap", fixed(8.0), .Fill)
+                if room > 60.0 { caption(mut v, "name", view.name(row), .Fill, pick(look.name, row.expanded)) }
+            }
+        }
+    }
+}
+
+/// The colour is flat over 55 % of the box and turns deep towards its end.
+priv fn share_cell(mut v: ui.View<Msg>, colors: Palette, look: Looks, width: f32, fraction: Option<f64>, share: str, open: bool) {
+    let box = std.num.max(width - 8.0, 2.0)
+    let track = box - 2.0
+    v.row("share", ui.Box { w: fixed(width), h: .Fill, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+        v.stack("box", ui.Box { style: look.frame, w: fixed(box), h: .Fill }) { mut v =>
+            let length = track * std.num.clamp(fraction ?? 0.0, 0.0, 1.0).to_f32()
+            let flat = track * 0.55
+            v.row("fill", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(1.0) }) { mut v =>
+                if length >= 0.5 { v.rect("light", ui.Box { style: look.light, w: fixed(std.num.min(length, flat)), h: .Fill }) }
+                if length > flat {
+                    let from = ink(colors.gradient_light)
+                    let to = from.mix_srgb(ink(colors.gradient_deep), (length - flat) / (track - flat))
+                    let deep = v.style(ui.Style { gradient: .Some(ui.Gradient { from, to }) })
+                    v.rect("deep", ui.Box { style: deep, w: fixed(length - flat), h: .Fill })
+                }
+            }
+            v.row("label", ui.Box { align: .Center, w: .Fill, h: .Fill }) { mut v => caption(mut v, "text", share, .Fill, pick(look.center, open)) }
+        }
+    }
+}
+
+priv fn result_row(mut v: ui.View<Msg>, app: App, art: Art, results: Results, at: u64, window: f32) {
+    let .Some(view) = app.view else { return }
+    let id = results.rows[at]
+    let node = view.tree.nodes[id]
+    let columns: u64 = if results.tab == .Duplicates { 6 } else { 3 }
+    let background = filled(mut v, row_color(app, art.colors, at))
+    let left = lettering(mut v, art.colors.text, regular(), .Left)
+    let right = lettering(mut v, art.colors.text, regular(), .Right)
+    v.row_ix(at, ui.Box { style: background, w: .Hug, h: fixed(ROW) }) { mut v =>
+        for column in 0..columns {
+            let width = result_width(column, columns, window)
+            if column == 0 {
+                v.row("path", ui.Box { w: fixed(width), h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    draw_icon(mut v, art, "icon", .File, 16, 1.0)
+                    caption(mut v, "text", short_path(view.node_path(id), width - 34.0), .Fill, left)
+                }
+                continue
+            }
+            let text = match column {
+                1 => if columns == 6 { bytes(.Some(results.groups[results.group[at]].size), false) } else { bytes(node.logical, node.partial) }
+                2 => if columns == 6 { bytes(results.allocated[at], false) } else { bytes(node.allocated, node.allocated_partial) }
+                3 => "${results.group[at] + 1}"
+                4 => "${results.groups[results.group[at]].copies}"
+                _ => bytes(results.groups[results.group[at]].allocated, results.groups[results.group[at]].partial)
+            }
+            v.row_at("number", column, ui.Box { align: .Center, w: fixed(width), h: .Fill, pad: insets(2.0, 0.0, 6.0, 0.0) }) { mut v => caption(mut v, "text", text, .Fill, right) }
+        }
+    }
+}

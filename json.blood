@@ -1,0 +1,87 @@
+/// The JSON the Rust scanner writes for `--scan-json`.
+namespace fileharbor
+
+priv const FLUSH_AT: u64 = 65536
+
+/// UTF-8 text in quotes. An unpaired surrogate becomes an escape, so distinct names stay distinct.
+pub fn write_string(mut out: Vec<u8>, value: [u16]) {
+    out.push_byte('"')
+    for point in code_points(value) {
+        if point == '"' {
+            out.push_str("\\\"")
+        } else if point == '\\' {
+            out.push_str("\\\\")
+        } else if point < 0x20 || point >= 0xd800 && point < 0xe000 {
+            out.push_str("\\u")
+            out.push_hex(point.to_u64(), 4, .Lower)
+        } else {
+            let _ = out.push_scalar(point)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn write_size(mut out: Vec<u8>, size: Option<u64>) {
+    if size is .Some(bytes) { out.push_u64(bytes) } else { out.push_str("null") }
+}
+
+priv fn write_node(mut out: Vec<u8>, path: [u16], node: Node) {
+    out.push_str("{\"path\":")
+    write_string(mut out, path)
+    out.push_str(if node.directory { ",\"kind\":\"directory\",\"size\":" } else { ",\"kind\":\"file\",\"size\":" })
+    write_size(mut out, node.logical)
+    out.push_str(",\"allocated\":")
+    write_size(mut out, node.allocated)
+    out.push_str(",\"files\":")
+    out.push_u64(node.files)
+    out.push_str(",\"folders\":")
+    out.push_u64(node.folders)
+    write_flag(mut out, ",\"partial\":", node.partial)
+    write_flag(mut out, ",\"allocated_partial\":", node.allocated_partial)
+    write_flag(mut out, ",\"hardlink_alias\":", node.hardlink_alias)
+    out.push_byte('}')
+}
+
+pub fn write_flag(mut out: Vec<u8>, name: str, value: bool) {
+    out.push_str(name)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+/// A folder whose children are being written, and the length of its own path.
+@derive(Copy)
+struct OpenFolder {
+    id: u64
+    path_length: u64
+    next: u64
+}
+
+pub fn write_tree(output: str, tree: Tree, elapsed_seconds: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(output, .Truncate)?
+    defer std.sys.Fs.close(move file)?
+    let out = Vec.with_capacity_u8(2 * FLUSH_AT)
+    out.push_str("{\"scanner\":\"MFT\",\"reader\":\"ioctl\",\"elapsed_seconds\":$elapsed_seconds,\"errors\":${tree.errors},\"skipped\":${tree.skipped},\"nodes\":[")
+    let path: Vec<u16> = []
+    write_node(mut out, path, tree.nodes[0])
+    let pending: Vec<OpenFolder> = [OpenFolder { id: 0, path_length: 0, next: 0 }]
+    while pending.len() > 0 {
+        let top = pending.len() - 1
+        let folder = pending[top]
+        path.truncate(folder.path_length)
+        if folder.next == tree.nodes[folder.id].children.len() {
+            pending.truncate(top)
+            continue
+        }
+        pending[top].next += 1
+        let id = tree.nodes[folder.id].children[folder.next]
+        push_component(mut path, tree.nodes[id].name)
+        out.push_byte(',')
+        write_node(mut out, path, tree.nodes[id])
+        pending.push(OpenFolder { id, path_length: path.len(), next: 0 })
+        if out.len() >= FLUSH_AT {
+            std.sys.Fs.write_all(file, out)?
+            out.clear()
+        }
+    }
+    out.push_str("]}\n")
+    std.sys.Fs.write_all(file, out)?
+}

@@ -1,0 +1,311 @@
+/// Drives, folders, the list of recent scans and starting other programs.
+namespace fileharbor.gui
+
+pub struct Drive {
+    pub root: str
+    pub name: str
+    pub kind: str
+    pub supported: bool
+    pub used: u64
+    pub total: u64
+    pub free: u64
+}
+
+pub struct Recent {
+    pub path: str
+    pub size: u64
+    /// Seconds since 1970.
+    pub time: u64
+}
+
+pub const MOST_RECENT: u64 = 5
+priv const UNIX_EPOCH: u64 = 11_644_473_600
+priv const NO_ATTRIBUTES: u32 = 0xffff_ffff
+
+/// Text for a Windows call, with its terminator.
+pub fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+/// The text before the terminator of a buffer that Windows filled.
+priv fn narrow(units: [u16]) -> str {
+    let end: u64 = 0
+    while end < units.len() && units[end] != 0 { end += 1 }
+    readable(units[..end])
+}
+
+/// The local date of a time in minutes since 1601, or an empty text for 0.
+pub fn local_date(minutes: u32) -> str needs { Windows } {
+    if minutes == 0 { return "" }
+    let ticks: [u64; 1] = [minutes.to_u64() * 600_000_000]
+    let universal = SystemTime {}
+    let local = SystemTime {}
+    if Windows.split_time(ticks, mut universal) == 0 { return "" }
+    if Windows.local_time(.None, universal, mut local) == 0 { return "" }
+    date(local.day.to_u64(), local.month.to_u64(), local.year.to_u64())
+}
+
+/// Seconds since 1970.
+pub fn now() -> u64 needs { Windows } {
+    let ticks: u64 = 0
+    Windows.system_time(mut ticks)
+    ticks / 10_000_000 - UNIX_EPOCH
+}
+
+/// `Today`, `Yesterday` or the local date of a time in seconds since 1970.
+pub fn when(time: u64, now: u64) -> str needs { Windows } {
+    let day = local_date(((time + UNIX_EPOCH) / 60).to_u32())
+    if day == local_date(((now + UNIX_EPOCH) / 60).to_u32()) { return "Today" }
+    if day == local_date(((now + UNIX_EPOCH - 86_400) / 60).to_u32()) { return "Yesterday" }
+    day
+}
+
+pub struct Volume { pub label: str, pub system: str }
+
+/// The label and file system of a drive root such as `C:\`.
+pub fn volume(root: str) -> Option<Volume> needs { Windows } {
+    let label: [u16; 261] = [0; 261]
+    let system: [u16; 261] = [0; 261]
+    if Windows.volume_information(wide(root), mut label, 261, .None, .None, .None, mut system, 261) == 0 { return .None }
+    .Some(Volume { label: narrow(label), system: narrow(system) })
+}
+
+pub fn is_ntfs(system: str) -> bool { system == "NTFS" || system == "ntfs" }
+
+/// Free and total bytes of the drive that holds a path.
+pub fn space(path: str) -> Option<(u64, u64)> needs { Windows } {
+    if path.len() < 3 { return .None }
+    let available: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    if Windows.disk_space(wide(path[0..3].clone()), mut available, mut total, mut free) == 0 { return .None }
+    .Some((free, total))
+}
+
+/// One storage property of an open volume, or false when the driver does not report it.
+priv fn property(device: u64, id: u64, mut answer: [u8]) -> bool needs { fileharbor.Win32 } {
+    let query: [u64; 2] = [id, 0]
+    let returned: u32 = 0
+    let size = answer.len().to_u32()
+    let done = fileharbor.Win32.device_control(device, 0x2d1400, query, 12, mut answer, size, mut returned, .None)
+    done != 0 && returned >= 12
+}
+
+/// The bus or media of the disk behind a volume. This needs no access rights to the volume.
+priv fn media(letter: u16) -> str needs { fileharbor.Win32 } {
+    let name: [u16; 7] = ['\\', '\\', '.', '\\', letter, ':', 0]
+    let device = fileharbor.Win32.create_file(name, 0, 3, .None, 3, 0, 0)
+    if device == 0xffff_ffff_ffff_ffff { return "" }
+    let description: [u8; 64] = [0; 64]
+    let bus: u8 = if property(device, 0, mut description) { description[28] } else { 0 }
+    let penalty: [u8; 12] = [0; 12]
+    let measured = property(device, 7, mut penalty)
+    let _ = fileharbor.Win32.close_handle(device)
+    if bus == 17 { return "NVMe" }
+    if bus == 7 { return "USB" }
+    if !measured { return "" }
+    if penalty[8] == 0 { "SSD" } else { "HDD" }
+}
+
+/// Fixed and removable volumes that have media, with their usage.
+pub fn drives() -> Vec<Drive> needs { Windows, fileharbor.Win32 } {
+    // Do not ask for media in an empty card reader.
+    let _ = Windows.error_mode(1)
+    let mask = Windows.logical_drives()
+    let found: Vec<Drive> = []
+    for index in 0..26u32 {
+        if mask >> index & 1 == 0 { continue }
+        let letter = 'A' + index.to_u16()
+        let root = readable([letter, ':', '\\'])
+        let kind = fileharbor.Win32.drive_type(wide(root))
+        if kind != 2 && kind != 3 { continue }
+        let .Some(usage) = space(root) else { continue }
+        let (free, total) = usage
+        if total == 0 { continue }
+        let info = volume(root) ?? Volume { label: "", system: "" }
+        let supported = info.system == "" || is_ntfs(info.system)
+        let detail = if !supported { "NTFS only" } else { media(letter) }
+        if detail == "" && kind == 2 { detail = "Removable" }
+        let label = if info.label != "" { info.label.clone() } else if kind == 2 { "Removable disk" } else { "Local disk" }
+        found.push(Drive {
+            name: "$label (${root[0..2]})"
+            kind: if info.system == "" { detail } else if detail == "" { info.system } else { "${info.system} · $detail" }
+            root: move root
+            supported
+            used: total - std.num.min(free, total)
+            total
+            free
+        })
+    }
+    found
+}
+
+/// One line per scan: size on disk, seconds since 1970 and the path, separated by tabs.
+pub fn parse_recent(text: str) -> Vec<Recent> {
+    let list: Vec<Recent> = []
+    for line in text.lines() {
+        if list.len() == MOST_RECENT { break }
+        let parts = line.split("\t")
+        if parts.len() != 3 || parts[2] == "" { continue }
+        try {
+            list.push(Recent { size: std.num.parse_u64(parts[0])?, time: std.num.parse_u64(parts[1])?, path: parts[2].clone() })
+        } catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+    }
+    list
+}
+
+pub fn format_recent(list: Vec<Recent>) -> str {
+    let text = ""
+    for entry in list { text.push("${entry.size}\t${entry.time}\t${entry.path}\n") }
+    text
+}
+
+/// Put a scan first, replacing an older scan of the same location.
+pub fn remember(mut list: Vec<Recent>, move entry: Recent) needs { fileharbor.Win32 } {
+    let kept: Vec<Recent> = [move entry]
+    let path = std.utf16.utf8_to_utf16(kept[0].path)
+    for old in list {
+        if kept.len() == MOST_RECENT { break }
+        if fileharbor.case_equal(std.utf16.utf8_to_utf16(old.path), path) { continue }
+        kept.push(old.clone())
+    }
+    list = move kept
+}
+
+priv fn recent_folder() -> Option<str> needs { std.sys.Env } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+    .Some("$base\\FileHarbor Blood")
+}
+
+pub fn load_recent() -> Vec<Recent> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(folder) = recent_folder() else { return [] }
+    let text = try { std.sys.Fs.read_text("$folder/recent.txt")? } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    parse_recent(text)
+}
+
+/// Recent is a convenience: a failed write loses nothing else.
+pub fn save_recent(list: Vec<Recent>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(folder) = recent_folder() else { return }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/recent.txt", format_recent(list))?
+    } catch { std.sys.IoError { .. } => return }
+}
+
+/// A location that can be scanned, or what to tell the user instead.
+pub fn scan_location(text: str, admin: bool) -> Result<str, str> needs { Windows, fileharbor.Win32 } {
+    let units = try { fileharbor.LocalPath.parse(text.trim())?.path } catch {
+        fileharbor.ScanError { .. } => return .Err("Choose a folder on a local NTFS drive, or enter its full path.")
+    }
+    let path = readable(units)
+    let root = path[0..3].clone()
+    let kind = fileharbor.Win32.drive_type(wide(root))
+    if kind < 2 { return .Err("This drive is unavailable. Reconnect it or choose another folder.") }
+    if kind > 3 {
+        return .Err("Choose a folder on a local NTFS drive. Network and optical drives are unsupported.")
+    }
+    if volume(root) is .Some(info) {
+        if info.system != "" && !is_ntfs(info.system) {
+            return .Err("This drive uses ${info.system}. Choose an NTFS drive to scan.")
+        }
+    } else {
+        let code = fileharbor.Win32.last_error()
+        if code == 21 || code == 1112 {
+            return .Err("This drive is unavailable. Insert or reconnect it, then try again.")
+        }
+    }
+    let attributes = Windows.file_attributes(wide("\\\\?\\$path"))
+    if attributes == NO_ATTRIBUTES {
+        let code = fileharbor.Win32.last_error()
+        // An ordinary process may not see a real folder. The elevated one checks it again.
+        if code == 5 && !admin { return .Ok(path) }
+        return .Err(match code {
+            2 | 3 | 267 => "The folder could not be found. Check the path or choose another folder."
+            5 => "Access to this folder was denied. Check its permissions or choose another folder."
+            _ => "The folder could not be opened. Check the path or choose another folder."
+        })
+    }
+    if attributes & 0x10 == 0 { return .Err("The path points to a file. Choose its folder instead.") }
+    .Ok(path)
+}
+
+/// What a failed scan means for the user.
+pub fn scan_message(error: str) -> str {
+    if error.starts_with("Not enough free memory") || error.contains("memory") {
+        "There is not enough memory to finish the scan. Close other apps or choose a smaller folder."
+    } else if error.contains("absent in MFT") || error.contains("(os error 2)") || error.contains("(os error 3)") {
+        "The folder could not be found. Check the path or choose another folder."
+    } else if error.contains("(os error 5)") || error.contains("(os error 1314)") {
+        "Access was denied. Run FileHarbor as administrator or choose another folder."
+    } else if error.contains("reparse point") || error.contains("changed during the scan") {
+        "The folder is a link or its path changed. Choose the actual folder and scan again."
+    } else if error.contains("MFT geometry changed") {
+        "The drive changed during the scan. Wait for disk activity to settle, then scan again."
+    } else {
+        "The scan could not finish. Check that the drive is connected and try again."
+    }
+}
+
+/// One argument in quotes. A path has no quotes, but it can end with a backslash.
+pub fn quoted(argument: str) -> str {
+    let end = argument.len()
+    while end > 0 && argument.byte(end - 1) == '\\' { end -= 1 }
+    let tail = argument[end..argument.len()]
+    "\"$argument$tail\""
+}
+
+@derive(Copy, Eq)
+pub enum Launch { Done, Cancelled, Failed }
+
+/// Start this program again as administrator. Windows asks the user first.
+pub fn restart_as_admin(window: u64, root: Option<str>) -> Launch needs { Windows, fileharbor.Win32 } {
+    let path = Vec.filled<u16>(32768, 0)
+    let length = Windows.module_path(0, mut path.view_of_mut(), 32768)
+    if length == 0 || length >= 32768 { return .Failed }
+    let parameters = if root is .Some(place) { "--scan-root ${quoted(place)}" } else { "" }
+    if Windows.execute(window, wide("runas"), path, wide(parameters), .None, 1) > 32 { return .Done }
+    if fileharbor.Win32.last_error() == 1223 { .Cancelled } else { .Failed }
+}
+
+/// Hand a path to the running Explorer, which has the user's ordinary rights. A file opened from
+/// here would otherwise start as administrator.
+pub fn explorer(window: u64, path: str, reveal: bool) -> bool needs { Windows, std.sys.Env } {
+    let folder = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+    let parameters = if reveal { "/select,\"$path\"" } else { "\"$path\"" }
+    Windows.execute(window, wide("open"), wide("$folder\\explorer.exe"), wide(parameters), .None, 1) > 32
+}
+
+/// The window of this program's thread.
+pub fn own_window() -> u64 needs { Windows } {
+    let class = wide("BloodUiWindowClass")
+    let thread = Windows.thread()
+    let window: u64 = 0
+    loop {
+        window = Windows.find_window(0, window, class, .None)
+        if window == 0 || Windows.window_thread(window, .None) == thread { return window }
+    }
+}
+
+/// Give the window the program's icon and a caption in the colour of the theme.
+pub fn dress_window(window: u64, caption: u32, dark: bool, scale: f32) needs { Windows } {
+    if window == 0 { return }
+    let module = Windows.module_handle(.None)
+    for kind in 0..2u64 {
+        let side = ((if kind == 0 { 16.0f32 } else { 32.0 }) * scale + 0.5).to_i32()
+        let icon = Windows.load_image(module, 1, 1, side, side, 0)
+        if icon != 0 { let _ = Windows.send(window, 0x80, kind, icon) }
+    }
+    let mode: [u32; 1] = [if dark { 1 } else { 0 }]
+    let _ = Windows.window_attribute(window, 20, mode, 4)
+    // COLORREF keeps red in the low byte.
+    let color: [u32; 1] = [caption >> 16 & 0xff | caption & 0xff00 | (caption & 0xff) << 16]
+    let _ = Windows.window_attribute(window, 35, color, 4)
+}

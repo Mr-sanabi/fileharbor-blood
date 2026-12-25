@@ -1,0 +1,515 @@
+/// What the window shows and how it answers the user. Nothing here draws or waits.
+namespace fileharbor.gui
+
+@derive(Copy, Eq)
+pub enum Menu { Open, Extension, Columns, Settings }
+
+@derive(Copy, Eq)
+pub enum Tab { Images, Duplicates, Extension }
+
+@derive(Copy, Eq)
+pub enum Choice { Preset { index: u64 }, Custom }
+
+/// Where the keyboard goes after a message.
+@derive(Copy, Eq)
+pub enum Focus { Table, Path, Extension }
+
+pub enum Msg {
+    Tick
+    Resize { height: f32 }
+    /// The Scan, Rescan or Stop button.
+    Scan
+    ScanPath { path: str }
+    EditPath
+    Path { text: str }
+    LeavePath
+    Elevate
+    Dismiss
+    OpenMenu { menu: Menu }
+    CloseMenu
+    PickDrive { index: u64 }
+    Browse
+    Theme
+    Reveal
+    Confirm { restart: bool }
+    Back
+    Images
+    Duplicates
+    Find
+    Extension { choice: Choice }
+    Custom { text: str }
+    Toggle { column: Column }
+    Sort { column: Column }
+    Width { column: Column, width: f32 }
+    Press { row: u64, chevron: bool, clicks: u32 }
+    Hover { row: Option<u64> }
+    Wheel { rows: i64 }
+    Key { key: ui.KeyIn }
+    /// The scroll thumb was taken `grip` rows below its top.
+    Grab { grip: f32 }
+    Top { row: f32 }
+}
+
+/// Work that must not run while the window handles a message.
+pub enum Effect {
+    Scan { job: u64, path: str }
+    Search { job: u64, root: str, from: Candidates }
+    /// Tell the worker which job the user still waits for.
+    Live { job: u64 }
+    Browse
+    Restart { root: Option<str> }
+    Show { path: str, reveal: bool }
+    Remember
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Scan, Search }
+
+pub struct Job {
+    pub number: u64
+    pub phase: Phase
+    pub root: str
+    pub started: u64
+}
+
+/// The files that a filter or the duplicate search found.
+pub struct Results {
+    pub tab: Tab
+    pub rows: Vec<u64>
+    /// The group of each row, for duplicates.
+    pub group: Vec<u64>
+    /// The size on disk of each row, for duplicates.
+    pub allocated: Vec<Option<u64>>
+    pub groups: Vec<Group>
+}
+
+pub const ROW: f32 = 27.0
+pub const HEADER: f32 = 27.0
+pub const STATUS: f32 = 25.0
+pub const TITLES: [(Column, str, f32); 7] = [
+    (.Name, "Name", 420.0), (.Size, "Size", 92.0), (.Allocated, "Allocated", 92.0), (.Files, "Files", 72.0),
+    (.Folders, "Folders", 76.0), (.Share, "% of parent", 96.0), (.Modified, "Modified", 92.0),
+]
+
+pub struct App {
+    pub admin: bool
+    pub dark: bool = true
+    pub banner: bool = true
+    pub drives: Vec<Drive> = []
+    pub recent: Vec<Recent> = []
+    pub path: str = ""
+    pub editing: bool = false
+    pub menu: Option<Menu> = .None
+    /// The folder to scan once the program runs as administrator.
+    pub confirm: Option<str> = .None
+    pub job: Option<Job> = .None
+    priv jobs: u64 = 0
+    pub view: Option<View> = .None
+    pub results: Option<Results> = .None
+    pub selected: u64 = 0
+    pub top: u64 = 0
+    /// The tree's own place while results are shown.
+    priv tree_selected: u64 = 0
+    priv tree_top: u64 = 0
+    pub hover: Option<u64> = .None
+    pub grip: f32 = 0.0
+    pub widths: [f32; 7] = [420.0, 92.0, 92.0, 72.0, 76.0, 96.0, 92.0]
+    pub hidden: u32 = 0
+    pub choice: Option<Choice> = .None
+    pub custom: str = ""
+    pub status: str = ""
+    /// The status of the shown scan, for the way back from results.
+    priv scan_status: str = ""
+    pub height: f32 = 760.0
+    pub focus: Option<Focus> = .None
+    pub effects: Vec<Effect> = []
+}
+
+pub fn App.start(admin: bool, move drives: Vec<Drive>, move recent: Vec<Recent>) -> App {
+    let app = App { admin, drives: move drives, recent: move recent }
+    app.status = app.ready()
+    app
+}
+
+priv fn App.ready(app: App) -> str {
+    if app.admin { "Ready · fast scan" } else { "Ready · scanning needs administrator rights" }
+}
+
+pub fn App.scanning(app: App) -> bool { if app.job is .Some(job) { job.phase == .Scan } else { false } }
+
+/// The start screen shows until a scan starts.
+pub fn App.starting(app: App) -> bool { app.view.is_none() && !app.scanning() }
+
+pub fn App.title(app: App) -> str {
+    if app.job is .Some(job) && job.phase == .Scan { return "FileHarbor · Blood — scanning ${job.root}" }
+    if app.view is .Some(view) { "FileHarbor · Blood — ${view.root}" } else { "FileHarbor · Blood" }
+}
+
+pub fn App.scan_label(app: App) -> str {
+    if app.job.is_some() { return "Stop" }
+    if app.view is .Some(view) && view.root == app.path { "Rescan" } else { "Scan" }
+}
+
+/// The number of rows in the table, which is empty during a scan.
+pub fn App.count(app: App) -> u64 {
+    if app.scanning() { return 0 }
+    if app.results is .Some(results) { return results.rows.len() }
+    if app.view is .Some(view) { view.rows.len() } else { 0 }
+}
+
+/// The height of the rows below the toolbar, the tabs and the header.
+pub fn App.body(app: App) -> f32 {
+    let line: f32 = if app.scanning() { 3.0 } else { 0.0 }
+    std.num.max(app.height - 40.0 - line - 35.0 - HEADER - STATUS, 0.0)
+}
+
+/// Whole rows that fit.
+pub fn App.page(app: App) -> u64 { std.num.max((app.body() / ROW).to_u64(), 1) }
+
+pub fn App.last_top(app: App) -> u64 { app.count().saturating_sub(app.page()) }
+
+priv fn App.show_selected(mut app: App) {
+    let page = app.page()
+    if app.selected < app.top { app.top = app.selected }
+    if app.selected >= app.top + page { app.top = app.selected + 1 - page }
+    app.top = std.num.min(app.top, app.last_top())
+}
+
+priv fn App.leave_tree(mut app: App) {
+    if app.results.is_some() { return }
+    app.tree_selected = app.selected
+    app.tree_top = app.top
+}
+
+/// Start the location in the path box, or offer to restart as administrator.
+priv fn App.scan(mut app: App) needs { Windows, fileharbor.Win32 } {
+    if app.job.is_some() { return }
+    if app.path.trim() == "" { return }
+    let root = match scan_location(app.path, app.admin) {
+        .Ok(root) => root
+        .Err(message) => {
+            app.status = message
+            return
+        }
+    }
+    app.path = root.clone()
+    app.editing = false
+    if !app.admin {
+        app.confirm = .Some(root)
+        return
+    }
+    app.begin(.Scan, root.clone())
+    app.effects.push(.Scan { job: app.jobs, path: root })
+}
+
+priv fn App.begin(mut app: App, phase: Phase, move root: str) {
+    app.jobs += 1
+    app.job = .Some(Job { number: app.jobs, phase, root: move root, started: std.perf.now_ns() })
+    app.hover = .None
+    app.focus = .Some(.Table)
+    app.effects.push(.Live { job: app.jobs })
+    app.progress()
+}
+
+/// Say what runs and for how long.
+priv fn App.progress(mut app: App) {
+    let .Some(job) = app.job else { return }
+    let elapsed = std.perf.now_ns() - job.started
+    let text = match job.phase {
+        .Scan => "Scanning · ${clock(elapsed / 1_000_000_000)} · ${job.root}\tFast scan"
+        .Search => "Searching the selected folder · ${seconds(elapsed)}"
+    }
+    app.status = text
+}
+
+/// Give the window back at once. The worker drops what it finds.
+priv fn App.stop(mut app: App) {
+    let .Some(job) = app.job else { return }
+    let elapsed = std.perf.now_ns() - job.started
+    let text = match job.phase {
+        .Scan => "Stopped\tFast scan · ${seconds(elapsed)}"
+        .Search => "Search stopped."
+    }
+    app.status = text
+    app.job = .None
+    app.effects.push(.Live { job: 0 })
+}
+
+/// A scan ended. A result that nobody waits for is dropped.
+pub fn App.scanned(mut app: App, number: u64, move result: Result<fileharbor.Tree, str>, elapsed: u64) needs { Windows, fileharbor.Win32 } {
+    let .Some(job) = app.job else { return }
+    if job.number != number { return }
+    let root = job.root.clone()
+    app.job = .None
+    let summary = "Fast scan · ${seconds(elapsed)}"
+    match move result {
+        .Err(message) => {
+            app.status = "${scan_message(message)}\t$summary"
+            app.focus = .Some(.Path)
+        }
+        .Ok(tree) => {
+            let total = tree.nodes[0].allocated ?? tree.nodes[0].logical ?? 0
+            let status = if space(root) is .Some(usage) { "Free ${short_size(usage.0)} of ${short_size(usage.1)} · " } else { "" }
+            status.push("${count(tree.nodes[0].files)} files · ${count(tree.nodes[0].folders)} folders · ${count(tree.skipped)} excluded")
+            if tree.errors != 0 { status.push(" · ${count(tree.errors)} errors") }
+            status.push("\t$summary")
+            app.leave_tree()
+            let layout: Option<Layout> = if app.view is .Some(old) && old.root == root {
+                Option<Layout>.Some(old.layout(app.tree_selected, app.tree_top))
+            } else { .None }
+            let units = std.utf16.utf8_to_utf16(root)
+            app.view = .None
+            app.results = .None
+            let view = View.open(move tree, root.clone(), move units)
+            app.selected = 0
+            app.top = 0
+            if layout is .Some(known) {
+                let (selected, top) = view.restore(known)
+                app.selected = selected
+                app.top = top
+            }
+            app.view = .Some(move view)
+            app.top = std.num.min(app.top, app.last_top())
+            app.scan_status = status.clone()
+            app.status = move status
+            remember(mut app.recent, Recent { path: move root, size: total, time: now() })
+            app.effects.push(.Remember)
+            app.focus = .Some(.Table)
+        }
+    }
+}
+
+/// The duplicate search ended. `.None` means that it was stopped.
+pub fn App.searched(mut app: App, number: u64, move result: Option<Duplicates>, elapsed: u64) {
+    let .Some(job) = app.job else { return }
+    if job.number != number { return }
+    app.job = .None
+    let .Some(found) = move result else { return }
+    let status = "${found.summary()} · ${seconds(elapsed)}"
+    let results = Results { tab: .Duplicates, rows: [], group: [], allocated: [], groups: [] }
+    for at in 0..found.groups.len() {
+        for file in found.groups[at].files {
+            results.rows.push(file.id)
+            results.group.push(at)
+            results.allocated.push(file.allocated)
+        }
+    }
+    let Duplicates { groups, .. } = move found
+    results.groups = move groups
+    app.show_results(move results, move status)
+}
+
+priv fn App.show_results(mut app: App, move results: Results, move status: str) {
+    app.leave_tree()
+    app.results = .Some(move results)
+    app.selected = 0
+    app.top = 0
+    app.status = move status
+    app.focus = .Some(.Table)
+}
+
+/// The filters look in the folder that is selected in the tree.
+priv fn App.search(mut app: App, tab: Tab) {
+    if app.job.is_some() { return }
+    let place = if app.results.is_some() { app.tree_selected } else { app.selected }
+    let started = std.perf.now_ns()
+    let .Some(view) = app.view else { return }
+    let folder = view.folder(place)
+    if tab == .Duplicates {
+        let from = candidates(view.tree, folder)
+        let root = view.root[0..3].clone()
+        app.begin(.Search, root.clone())
+        app.effects.push(.Search { job: app.jobs, root: move root, from: move from })
+        return
+    }
+    let suffix: Option<str> = .None
+    if tab == .Extension {
+        let text = match app.choice {
+            .Some(.Preset { index }) => PRESETS[index].clone()
+            .Some(.Custom) => app.custom.clone()
+            .None => return
+        }
+        suffix = extension_suffix(text)
+        if suffix.is_none() {
+            app.status = "Enter one file extension, such as jpg."
+            return
+        }
+    }
+    let rows = filter(view.tree, folder, suffix)
+    let status = "${count(rows.len())} matching files · ${seconds(std.perf.now_ns() - started)}"
+    app.show_results(Results { tab, rows: move rows, group: [], allocated: [], groups: [] }, move status)
+}
+
+priv fn App.back(mut app: App) {
+    if app.job.is_some() || app.results.is_none() { return }
+    app.results = .None
+    app.selected = app.tree_selected
+    app.top = std.num.min(app.tree_top, app.last_top())
+    app.status = app.scan_status.clone()
+    app.focus = .Some(.Table)
+}
+
+/// The scanned node of a row. A `[Files - N]` row names its folder.
+pub fn App.node(app: App, row: u64) -> Option<u64> {
+    if row >= app.count() { return .None }
+    if app.results is .Some(results) { return .Some(results.rows[row]) }
+    if app.view is .Some(view) { .Some(view.rows[row].node) } else { .None }
+}
+
+/// Files packed by Windows itself are left alone, as opening them would unpack them.
+pub fn App.can_reveal(app: App) -> bool {
+    let .Some(id) = app.node(app.selected) else { return false }
+    let .Some(view) = app.view else { return false }
+    !view.tree.nodes[id].wof
+}
+
+/// Open or reveal the selected item if the path still leads to the scanned one.
+priv fn App.show(mut app: App, reveal: bool) needs { fileharbor.Win32 } {
+    let .Some(id) = app.node(app.selected) else { return }
+    let .Some(view) = app.view else { return }
+    let node = view.tree.nodes[id]
+    if node.wof {
+        app.status = "Files compressed by Windows cannot be opened from here."
+        return
+    }
+    let units = fileharbor.node_path(view.path, view.tree.nodes, id)
+    let same = try { fileharbor.path_reference(units, view.tree.serial)? == node.reference } catch { fileharbor.ScanError { .. } => false }
+    if !same {
+        app.status = "This item changed since the scan. Scan again."
+        return
+    }
+    app.effects.push(.Show { path: readable(units), reveal })
+}
+
+/// Change the shown tree in place. `none` is the answer without one.
+priv fn App.change<R>(mut app: App, move none: R, edit: |mut View| -> R) -> R {
+    let .Some(view) = std.mem.replace(mut app.view, .None) else { return none }
+    let answer = edit(mut view)
+    app.view = .Some(move view)
+    answer
+}
+
+priv fn App.toggle(mut app: App, row: u64) -> bool needs { fileharbor.Win32 } {
+    if app.results.is_some() { return false }
+    app.change(false) { mut view => view.collapse(row) || view.expand(row) }
+}
+
+priv fn App.key(mut app: App, key: ui.KeyIn) needs { fileharbor.Win32 } {
+    let rows = app.count()
+    if rows == 0 { return }
+    let at = app.selected
+    let page = app.page()
+    match key {
+        .Up => app.selected = at.saturating_sub(1)
+        .Down => app.selected = std.num.min(at + 1, rows - 1)
+        .PageUp => app.selected = at.saturating_sub(page)
+        .PageDown => app.selected = std.num.min(at + page, rows - 1)
+        .Home => app.selected = 0
+        .End => app.selected = rows - 1
+        .Enter => if !app.toggle(at) { app.show(false) }
+        .Right => if app.results.is_none() {
+            app.selected = app.change(at) { mut view => if view.rows[at].expanded { at + 1 } else { let _ = view.expand(at); at } }
+        }
+        .Left => if app.results.is_none() {
+            app.selected = app.change(at) { mut view => if view.collapse(at) { at } else { view.parent_row(at) } }
+        }
+        _ => return
+    }
+    app.show_selected()
+}
+
+pub fn App.update(mut app: App, move msg: Msg) needs { Windows, fileharbor.Win32 } {
+    match move msg {
+        .Tick => app.progress()
+        .Resize { height } => {
+            app.height = height
+            app.top = std.num.min(app.top, app.last_top())
+        }
+        .Scan => if app.job.is_some() { app.stop() } else { app.scan() }
+        .ScanPath { path } => {
+            app.path = move path
+            app.scan()
+        }
+        .EditPath => if app.job.is_none() {
+            app.editing = true
+            app.focus = .Some(.Path)
+        }
+        .Path { text } => app.path = move text
+        .LeavePath => {
+            app.editing = false
+            if app.view is .Some(view) { app.path = view.root.clone() }
+            app.focus = .Some(.Table)
+        }
+        .Elevate => app.effects.push(.Restart { root: .None })
+        .Dismiss => app.banner = false
+        .OpenMenu { menu } => app.menu = .Some(menu)
+        .CloseMenu => app.menu = .None
+        .PickDrive { index } => {
+            app.menu = .None
+            app.editing = false
+            app.path = app.drives[index].root.clone()
+        }
+        .Browse => {
+            app.menu = .None
+            app.effects.push(.Browse)
+        }
+        .Theme => {
+            app.menu = .None
+            app.dark = !app.dark
+        }
+        .Reveal => {
+            app.menu = .None
+            app.show(true)
+        }
+        .Confirm { restart } => {
+            let root = app.confirm.clone()
+            app.confirm = .None
+            if restart { app.effects.push(.Restart { root: move root }) } else {
+                app.status = "Scan cancelled. Administrator permissions are required."
+            }
+        }
+        .Back => app.back()
+        .Images => app.search(.Images)
+        .Duplicates => app.search(.Duplicates)
+        .Find => app.search(.Extension)
+        .Extension { choice } => {
+            app.menu = .None
+            app.choice = .Some(choice)
+            if choice is .Custom { app.focus = .Some(.Extension) }
+        }
+        .Custom { text } => app.custom = move text
+        .Toggle { column } => {
+            app.menu = .None
+            app.hidden = app.hidden ^ bit(column)
+        }
+        .Sort { column } => {
+            let at = app.selected
+            if app.results.is_none() { app.selected = app.change(at) { mut view => view.sort(column, at) } }
+            app.show_selected()
+        }
+        .Width { column, width } => app.widths[position(column)] = std.num.clamp(width, 40.0, 2000.0)
+        .Press { row, chevron, clicks } => {
+            app.editing = false
+            if row >= app.count() { return }
+            app.selected = row
+            // The second press on a chevron closes what the first one opened.
+            if chevron { let _ = app.toggle(row) } else if clicks == 2 && !app.toggle(row) { app.show(false) }
+            app.top = std.num.min(app.top, app.last_top())
+        }
+        .Hover { row } => app.hover = row
+        .Wheel { rows } => {
+            let to = std.num.max(app.top.to_i64() + rows, 0).to_u64()
+            app.top = std.num.min(to, app.last_top())
+        }
+        .Key { key } => app.key(key)
+        .Grab { grip } => app.grip = grip
+        .Top { row } => app.top = std.num.min(std.num.max(row + 0.5, 0.0).to_u64(), app.last_top())
+    }
+}
+
+pub fn position(column: Column) -> u64 {
+    for at in 0..TITLES.len() { if TITLES[at].0 == column { return at } }
+    0
+}
+
+pub fn bit(column: Column) -> u32 { 1u32 << position(column).to_u32() }

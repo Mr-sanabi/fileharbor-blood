@@ -1,0 +1,44 @@
+Package {
+    name: "fileharbor.gui"
+    version: "0.1.0"
+    entry: "fileharbor.gui.main"
+    deps: [
+        Dep { name: "fileharbor", source: .Path { path: "scanner" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: [
+            "GetLogicalDrives",
+            "SetErrorMode",
+            "GetDiskFreeSpaceExW",
+            "GetVolumeInformationW",
+            "GetFileAttributesW",
+            "GetSystemTimeAsFileTime",
+            "FileTimeToSystemTime",
+            "SystemTimeToTzSpecificLocalTime",
+            "GetModuleFileNameW",
+            "GetModuleHandleW",
+            "ExitProcess",
+            "GetCurrentThreadId",
+            "IsUserAnAdmin",
+            "ShellExecuteW",
+            "FindWindowExW",
+            "GetWindowThreadProcessId",
+            "LoadImageW",
+            "SendMessageW",
+            "DwmSetWindowAttribute",
+            "SetFilePointerEx",
+            "ReadFile",
+            "BCryptCreateHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptDestroyHash",
+        ]
+        windows: Link {
+            libs: ["user32", "shell32", "dwmapi", "bcrypt"]
+        }
+    }
+}

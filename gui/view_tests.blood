@@ -1,0 +1,108 @@
+namespace fileharbor.gui
+
+priv fn add(mut tree: fileharbor.Tree, parent: Option<u64>, name: str, directory: bool, size: u64) -> u64 {
+    let id = tree.nodes.len()
+    let node = fileharbor.Node.new(std.utf16.utf8_to_utf16(name), parent, directory, .Some(size), .Some(size))
+    node.reference = id + 100
+    if parent is .Some(above) { tree.nodes[above].children.push(id) }
+    tree.nodes.push(move node)
+    id
+}
+
+/// root: big (90: b1 60, b2 30), small (6: s 6), a.txt 3, z.txt 1
+priv fn sample() -> fileharbor.Tree {
+    let tree = fileharbor.Tree { nodes: [], serial: 7, errors: 0, skipped: 0 }
+    let root = add(mut tree, .None, r"C:\root", true, 100)
+    let big = add(mut tree, .Some(root), "big", true, 90)
+    let _ = add(mut tree, .Some(big), "b2", false, 30)
+    let _ = add(mut tree, .Some(big), "B1", false, 60)
+    let small = add(mut tree, .Some(root), "small", true, 6)
+    let _ = add(mut tree, .Some(small), "s", false, 6)
+    let _ = add(mut tree, .Some(root), "a.txt", false, 3)
+    let _ = add(mut tree, .Some(root), "z.txt", false, 1)
+    tree
+}
+
+priv fn opened() -> View needs { fileharbor.Win32 } {
+    View.open(sample(), r"C:\root", std.utf16.utf8_to_utf16(r"C:\root"))
+}
+
+priv fn names(view: View) -> str { std.text.join([view.name(row) for row in view.rows], "|") }
+
+test "a scan opens with its root expanded and the largest first" {
+    provide { fileharbor.Win32 } {
+        let view = opened()
+        assert names(view) == r"C:\root|big|small|[Files - 2]"
+        assert view.rows[0].expanded
+        assert view.fraction(view.rows[0]) == .Some(1.0)
+        assert view.fraction(view.rows[1]) == .Some(0.9)
+        assert view.fraction(view.rows[3]) == .Some(0.04)
+        assert view.number(view.rows[3], .Allocated) == "4 B"
+        assert view.number(view.rows[3], .Folders) == "0"
+    }
+}
+
+test "rows expand and collapse in place" {
+    provide { fileharbor.Win32 } {
+        let view = opened()
+        assert view.expand(1)
+        assert !view.expand(1)
+        assert names(view) == r"C:\root|big|B1|b2|small|[Files - 2]"
+        assert view.parent_row(3) == 1
+        assert view.expand(5)
+        assert names(view) == r"C:\root|big|B1|b2|small|[Files - 2]|a.txt|z.txt"
+        assert !view.expand(2)
+        assert view.collapse(1)
+        assert names(view) == r"C:\root|big|small|[Files - 2]|a.txt|z.txt"
+        assert view.collapse(0)
+        assert names(view) == r"C:\root"
+    }
+}
+
+test "sorting keeps the open folders and finds the selected row" {
+    provide { fileharbor.Win32 } {
+        let view = opened()
+        assert view.expand(1)
+        // Row 3 is b2.
+        assert view.sort(.Name, 3) == 3
+        assert names(view) == r"C:\root|big|B1|b2|small|[Files - 2]"
+        assert view.sort(.Name, 3) == 3
+        assert names(view) == r"C:\root|small|big|b2|B1|[Files - 2]"
+        assert view.sort(.Size, 3) == 3
+        assert names(view) == r"C:\root|big|B1|b2|small|[Files - 2]"
+        assert view.sort(.Size, 0) == 0
+        assert names(view) == r"C:\root|[Files - 2]|small|big|b2|B1"
+    }
+}
+
+test "a rescan restores the open folders, the selection and the first row" {
+    provide { fileharbor.Win32 } {
+        let view = opened()
+        let _ = view.expand(3)
+        let _ = view.sort(.Name, 0)
+        let layout = view.layout(4, 2)
+        let next = opened()
+        let place = next.restore(layout)
+        assert names(next) == r"C:\root|big|small|[Files - 2]|a.txt|z.txt"
+        assert place.0 == 4 && place.1 == 2
+        // Another volume has nothing to restore.
+        let other = opened()
+        other.tree.serial = 8
+        let first = other.restore(layout)
+        assert first.0 == 0 && names(other) == r"C:\root|big|small|[Files - 2]"
+    }
+}
+
+test "a folder shows the newest change below it" {
+    provide { fileharbor.Win32 } {
+        let tree = sample()
+        tree.nodes[3].modified = .Some(1_781_524_800_000)
+        tree.nodes[6].modified = .Some(1_781_000_000_000)
+        let view = View.open(move tree, "", [])
+        let newest = minutes(.Some(1_781_524_800_000))
+        assert view.changed(view.rows[0]) == newest
+        assert view.changed(view.rows[1]) == newest
+        assert view.changed(view.rows[2]) == 0
+        assert view.changed(view.rows[3]) == minutes(.Some(1_781_000_000_000))
+    }
+}

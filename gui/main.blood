@@ -1,0 +1,197 @@
+/// The window of FileHarbor. It scans and searches on one worker thread, so it always answers.
+///
+/// `--scan-root <folder>` scans a folder at the start. A restart as administrator uses it.
+namespace fileharbor.gui
+
+enum Task {
+    Scan { job: u64, path: str }
+    Search { job: u64, root: str, from: Candidates }
+}
+
+enum Answer {
+    Scan { job: u64, result: Result<fileharbor.Tree, str>, elapsed: u64 }
+    Search { job: u64, result: Option<Duplicates>, elapsed: u64 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.Host.Live, Windows, fileharbor.Win32 } {
+        let tasks = std.sync.Channel.unbounded<Task>()
+        let answers = std.sync.Channel.unbounded<Answer>()
+        let live = std.sync.Shared.new_atomic<u64>(0)
+        scope {
+            let worker = fork { work(tasks, answers, live) }
+            window(tasks, answers, live)
+            // A scan cannot be interrupted, so it must not hold up the end of the program.
+            Windows.exit(0)
+            std.sync.Channel.close(tasks)
+            let _ = std.tasks.Task.join(move worker)
+        }
+        std.sync.Channel.release(move tasks)
+        std.sync.Channel.release(move answers)
+        std.sync.Shared.release_atomic(move live)
+        0
+    }
+}
+
+/// Run one task after another. A task that the user stopped before it began is skipped.
+priv fn work(
+    tasks: std.sync.Channel<Task>,
+    answers: std.sync.Channel<Answer>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { Windows, fileharbor.Win32 } {
+    loop {
+        let task = try { tasks.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let started = std.perf.now_ns()
+        match move task {
+            .Scan { job, path } => {
+                if stopped(live, job) { continue }
+                let result = scan_folder(path)
+                let _ = answers.try_send(.Scan { job, result: move result, elapsed: std.perf.now_ns() - started })
+            }
+            .Search { job, root, from } => {
+                if stopped(live, job) { continue }
+                let result = find_duplicates(root, move from, live, job)
+                let _ = answers.try_send(.Search { job, result: move result, elapsed: std.perf.now_ns() - started })
+            }
+        }
+    }
+}
+
+priv fn scan_folder(path: str) -> Result<fileharbor.Tree, str> needs { fileharbor.Win32 } {
+    try {
+        let stages = fileharbor.Stages { enabled: false }
+        .Ok(fileharbor.scan(fileharbor.LocalPath.parse(path)?, mut stages)?)
+    } catch { fileharbor.ScanError { message } => .Err(message) }
+}
+
+/// The folder after `--scan-root`.
+priv fn requested_root() -> Option<str> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--scan-root" { .Some(args[1].clone()) } else { .None }
+}
+
+priv fn window(
+    tasks: std.sync.Channel<Task>,
+    answers: std.sync.Channel<Answer>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { Windows, fileharbor.Win32, std.sys.Env, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let app = App.start(Windows.is_admin() != 0, drives(), load_recent())
+    if requested_root() is .Some(root) { app.update(.ScanPath { path: root }) }
+    let art = Art { colors: Palette.dark(), images: [] }
+    // What the window was last dressed for.
+    let scale: f32 = 0.0
+    let dark = true
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    loop {
+        let open = runner.next(mut app, { app, mut shell =>
+            shell.window_with(ui.app.MAIN, app.title(), ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 1180.0, h: 760.0 }, min: .Some(ui.app.Size { w: 700.0, h: 420.0 }) }
+                theme: if app.dark { .Dark } else { .Light }
+                motion: .Instant
+                capacity: 2048
+            })
+            shell.on_change { info => .Resize { height: info.h } }
+            if app.job.is_some() { shell.every("progress", std.time.millis(100), .Tick) }
+        }, { _, app, mut v => draw(mut v, app, art) }, { mut app, move msg, mut cmds =>
+            app.update(move msg)
+            if app.focus is .Some(target) {
+                app.focus = .None
+                cmds.focus(match target {
+                    .Table => table_body()
+                    .Path => path_field()
+                    .Extension => extension_field()
+                })
+            }
+        })
+        if !open { return }
+        let changed = false
+        while answers.try_recv() is .Ok(answer) {
+            changed = true
+            match move answer {
+                .Scan { job, result, elapsed } => app.scanned(job, move result, elapsed)
+                .Search { job, result, elapsed } => app.searched(job, move result, elapsed)
+            }
+        }
+        let effects = std.mem.replace(mut app.effects, [])
+        for effect in move effects {
+            changed = true
+            if !perform(mut app, move effect, tasks, live) { return }
+        }
+        if runner.window(ui.app.MAIN) is .Some(info) {
+            if info.scale != scale || app.dark != dark {
+                scale = info.scale
+                dark = app.dark
+                changed = true
+                art = dress(mut runner, dark, scale)
+            }
+        }
+        if changed { runner.invalidate_all() }
+    }
+}
+
+/// Upload the icons in the size and the colours that the window needs now.
+priv fn dress(mut runner: ui.app.Runner<ui.app.Main, Msg>, dark: bool, scale: f32) -> Art needs { Windows, ui.WindowHost } {
+    let colors = if dark { Palette.dark() } else { Palette.light() }
+    let images = Vec.with_capacity<ui.ImageId>(USES.len())
+    for use in USES {
+        let size = (use.1.to_f32() * scale + 0.5).to_u64()
+        let pixels = picture(use.0, size, colors)
+        let _ = runner.with_window(ui.app.MAIN) { mut shown => images.push(shown.upload_image(pixels, size, size)) }
+    }
+    dress_window(own_window(), colors.bar, dark, scale)
+    Art { colors, images: move images }
+}
+
+/// Do what a message asked for. Returns false when the window has to close.
+priv fn perform(
+    mut app: App,
+    move effect: Effect,
+    tasks: std.sync.Channel<Task>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { Windows, fileharbor.Win32, std.sys.Env, std.sys.Fs, ui.desktop.Host } {
+    match move effect {
+        .Live { job } => live.with { value => value.store(job, .Relaxed) }
+        .Scan { job, path } => { let _ = tasks.try_send(.Scan { job, path }) }
+        .Search { job, root, from } => { let _ = tasks.try_send(.Search { job, root, from: move from }) }
+        .Remember => save_recent(app.recent)
+        .Show { path, reveal } => if !explorer(own_window(), path, reveal) { app.status = "Explorer could not open this item." }
+        .Browse => {
+            let options = ui.desktop.OpenFileOptions { title: .Some("Choose a folder to scan"), can_choose_files: false, can_choose_directories: true }
+            try {
+                if ui.desktop.open_files(options)? is .Some(chosen) && chosen.len() > 0 {
+                    app.editing = false
+                    app.path = chosen[0].clone()
+                }
+            } catch {
+                ui.desktop.Error.Failed { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.InvalidUrl { message } => app.status = "The folder dialog could not open: $message"
+                ui.desktop.Error.Unsupported => app.status = "The folder dialog is not available."
+            }
+        }
+        .Restart { root } => match restart_as_admin(own_window(), root) {
+            .Done => return false
+            .Cancelled => app.status = "Administrator rights were not granted."
+            .Failed => app.status = "Could not restart with administrator rights. Open FileHarbor as administrator and try again."
+        }
+    }
+    true
+}
+
+pub fn draw(mut v: ui.View<Msg>, app: App, art: Art) needs { Windows } {
+    let colors = art.colors
+    let base = v.style(ui.Style { bg: .Some(ink(colors.window)), color: .Some(ink(colors.text)), font: regular() })
+    v.stack("window", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
+        v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let line = filled(mut v, colors.bar_line)
+            v.rect("top line", ui.Box { style: line, h: fixed(1.0) })
+            toolbar(mut v, app, art)
+            if app.scanning() { progress(mut v, app, colors) }
+            tabs(mut v, app, art)
+            v.rect("tabs line", ui.Box { style: line, h: fixed(1.0) })
+            if app.starting() { start_screen(mut v, app, art) } else { table(mut v, app, art) }
+            status(mut v, app, colors)
+        }
+        menus(mut v, app, colors)
+        dialog(mut v, app, art)
+    }
+}

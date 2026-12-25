@@ -1,0 +1,27 @@
+namespace fileharbor.gui
+
+test "every mask unpacks to its full size" {
+    for mask in [FOLDER_BACK, FOLDER_FRONT, OPEN_FOLDER, FILE_BODY, FILE_FOLD, DRIVE_BODY, DRIVE_EDGE, DRIVE_LED,
+        CHEVRON_RIGHT, CHEVRON_DOWN, DROPDOWN, GEAR, RESCAN, SEARCH, STOP, WARNING, CLOSE] {
+        assert unpack(mask).len() == SIDE * SIDE
+    }
+}
+
+test "scaling keeps full and empty coverage" {
+    let full = Vec.filled<u8>(SIDE * SIDE, 255)
+    let empty = Vec.filled<u8>(SIDE * SIDE, 0)
+    for size in [10u64, 13, 16, 20, 33] {
+        assert resample(full, size) == Vec.filled<u8>(size * size, 255)
+        assert resample(empty, size) == Vec.filled<u8>(size * size, 0)
+    }
+}
+
+test "a layer in front covers the one behind it" {
+    let colors = Palette.dark()
+    let pixels = picture(.Folder, 48, colors)
+    let front = unpack(FOLDER_FRONT)
+    let at: u64 = 0
+    while front[at] != 255 { at += 1 }
+    assert pixels[4 * at] == 0xf2 && pixels[4 * at + 1] == 0xc1 && pixels[4 * at + 2] == 0x4e && pixels[4 * at + 3] == 0xff
+    assert pixels[3] == 0
+}

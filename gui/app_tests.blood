@@ -1,0 +1,126 @@
+namespace fileharbor.gui
+
+/// root: folder (60: a.png 40, b.txt 20), c.jpg 10
+priv fn scan_result() -> fileharbor.Tree {
+    let tree = fileharbor.Tree { nodes: [], serial: 7, errors: 0, skipped: 2 }
+    let root = add(mut tree, .None, r"C:\root", true, 70)
+    let folder = add(mut tree, .Some(root), "folder", true, 60)
+    let _ = add(mut tree, .Some(folder), "a.png", false, 40)
+    let _ = add(mut tree, .Some(folder), "b.txt", false, 20)
+    let _ = add(mut tree, .Some(root), "c.jpg", false, 10)
+    tree
+}
+
+/// A window whose scan of a real folder has just begun.
+priv fn scanning_app() -> App needs { Windows, fileharbor.Win32 } {
+    let app = App.start(true, [], [])
+    app.update(.ScanPath { path: r"C:\Windows" })
+    app
+}
+
+test "a scan fills the table and Rescan keeps the open folders" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = scanning_app()
+        assert app.scanning() && app.scan_label() == "Stop"
+        assert app.title() == r"FileHarbor · Blood — scanning C:\Windows"
+        app.scanned(1, .Ok(scan_result()), 6_800_000_000)
+        assert app.count() == 3 && app.scan_label() == "Rescan"
+        assert app.title() == r"FileHarbor · Blood — C:\Windows"
+        assert app.status.contains("0 files · 0 folders · 2 excluded\tFast scan · 6.8 s")
+        assert app.recent[0].path == r"C:\Windows" && app.recent[0].size == 70
+
+        app.update(.Press { row: 1, chevron: true, clicks: 1 })
+        app.update(.Key { key: .Down })
+        assert app.count() == 5 && app.selected == 2
+        app.update(.Scan)
+        assert app.count() == 0
+        app.scanned(2, .Ok(scan_result()), 1)
+        assert app.count() == 5 && app.selected == 2
+    }
+}
+
+test "a stopped scan is dropped and the earlier tree stays" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = scanning_app()
+        app.scanned(1, .Ok(scan_result()), 1)
+        app.update(.Scan)
+        app.update(.Scan)
+        assert app.job.is_none() && app.status.starts_with("Stopped\t")
+        app.scanned(2, .Err("late"), 1)
+        assert app.count() == 3 && app.status.starts_with("Stopped\t")
+    }
+}
+
+test "a failed scan says why" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = scanning_app()
+        app.scanned(1, .Err("Access is denied. (os error 5)"), 1_000_000_000)
+        assert app.starting()
+        assert app.status == "Access was denied. Run FileHarbor as administrator or choose another folder.\tFast scan · 1.0 s"
+    }
+}
+
+test "without administrator rights a scan offers a restart" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = App.start(false, [], [])
+        app.update(.ScanPath { path: r"C:\Windows" })
+        assert app.job.is_none() && app.confirm == .Some(r"C:\Windows")
+        app.update(.Confirm { restart: false })
+        assert app.confirm.is_none() && app.effects.len() == 0
+        assert app.status == "Scan cancelled. Administrator permissions are required."
+    }
+}
+
+test "filters look in the selected folder and Files leads back" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = scanning_app()
+        app.scanned(1, .Ok(scan_result()), 1)
+        app.update(.Press { row: 1, chevron: false, clicks: 1 })
+        app.update(.Images)
+        assert app.count() == 1 && app.node(0) == .Some(2)
+        app.update(.Extension { choice: .Custom })
+        app.update(.Find)
+        assert app.status == "Enter one file extension, such as jpg."
+        app.update(.Custom { text: ".TXT" })
+        app.update(.Find)
+        assert app.count() == 1 && app.node(0) == .Some(3)
+        app.update(.Back)
+        assert app.count() == 3 && app.selected == 1
+        assert app.status.contains("2 excluded")
+    }
+}
+
+test "scrolling stays inside the rows and keys keep the selection visible" {
+    provide { Windows, fileharbor.Win32 } {
+        let app = scanning_app()
+        let tree = scan_result()
+        for at in 0..200u64 { let _ = add(mut tree, .Some(1), "file $at", false, at) }
+        app.scanned(1, .Ok(move tree), 1)
+        app.update(.Press { row: 1, chevron: true, clicks: 1 })
+        app.update(.Wheel { rows: -3 })
+        assert app.top == 0
+        app.update(.Key { key: .End })
+        assert app.selected == app.count() - 1 && app.top == app.last_top()
+        app.update(.Wheel { rows: 3 })
+        assert app.top == app.last_top()
+        // The last row holds the files of the root, and the one above it is in the folder.
+        app.update(.Key { key: .Up })
+        app.update(.Key { key: .Left })
+        assert app.selected == 1 && app.top == 1
+        app.update(.Key { key: .Left })
+        assert app.count() == 3 && app.top == 0
+    }
+}
+
+test "a narrow window takes room from the name column" {
+    let app = App.start(true, [], [])
+    assert tree_widths(app, 1180.0)[0] == 420.0
+    assert tree_widths(app, 800.0)[0] == 268.0
+    app.hidden = bit(.Modified)
+    assert tree_widths(app, 800.0)[0] == 360.0 && tree_widths(app, 800.0)[6] == 0.0
+}
+
+test "long paths keep the file name" {
+    assert short_path(r"C:\a\b.txt", 400.0) == r"C:\a\b.txt"
+    assert short_path(r"C:\one\two\three\four\five\six\name.txt", 160.0) == r"C:\one\two\thre…\name.txt"
+}

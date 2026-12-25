@@ -1,0 +1,47 @@
+/// The image and extension filters. They look at the files directly in one folder.
+namespace fileharbor.gui
+
+pub const PRESETS: [str; 12] = ["png", "jpg", "webp", "pdf", "docx", "xlsx", "txt", "mp3", "mp4", "zip", "7z", "exe"]
+priv const IMAGES: [str; 13] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "heic", "tif", "tiff", "psd", "avif"]
+
+/// A lowercase suffix with its dot, or `.None` when the text is not a file extension.
+pub fn extension_suffix(text: str) -> Option<str> {
+    let value = std.text.lower(text.trim())
+    if value.starts_with(".") { value = value[1..value.len()].clone() }
+    if value == "" || value.len() > 254 || value.starts_with(".") || value.ends_with(".") || value.contains("..") { return .None }
+    for character in value.chars() {
+        if character < 32 || character < 128 && r#"/\:*"?<>|"#.contains(std.text.from_scalar(character)) { return .None }
+    }
+    .Some(".$value")
+}
+
+/// Whether a name ends with a suffix from `extension_suffix` and has something before it.
+pub fn matches_suffix(name: [u16], suffix: str) -> bool {
+    let lower = std.text.lower(readable(name))
+    lower.len() > suffix.len() && lower.ends_with(suffix)
+}
+
+pub fn is_image(name: [u16]) -> bool {
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+    if dot == 0 { return false }
+    // Leading dots belong to the stem, so `.png` has no extension.
+    let stem = false
+    for at in 0..dot - 1 { if name[at] != '.' { stem = true } }
+    if !stem { return false }
+    let extension = std.text.lower(readable(name[dot..]))
+    for image in IMAGES { if extension == image { return true } }
+    false
+}
+
+/// The files directly in `folder` with a suffix, or its images without one.
+pub fn filter(tree: fileharbor.Tree, folder: u64, suffix: Option<str>) -> Vec<u64> {
+    let files: Vec<u64> = []
+    for id in tree.nodes[folder].children {
+        let node = tree.nodes[id]
+        if node.directory { continue }
+        let found = if suffix is .Some(tail) { matches_suffix(node.name, tail) } else { is_image(node.name) }
+        if found { files.push(id) }
+    }
+    files
+}

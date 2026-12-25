@@ -1,0 +1,125 @@
+/// The first screen: the drives, the folder button and the recent scans.
+namespace fileharbor.gui
+
+pub fn start_screen(mut v: ui.View<Msg>, app: App, art: Art) needs { Windows } {
+    let colors = art.colors
+    let width = std.num.max(std.num.min(v.width() - 32.0, 760.0), 240.0)
+    let heading = lettering(mut v, colors.text, semibold(15.0), .Left)
+    let hint = lettering(mut v, colors.secondary, regular(), .Right)
+    v.scroll("start", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: insets(0.0, 40.0, 0.0, 24.0) }) { mut v =>
+            v.col("column", ui.Box { w: fixed(width), h: .Hug }) { mut v =>
+                if app.banner && !app.admin {
+                    banner(mut v, art)
+                    v.spacer("under banner", .Fill, fixed(14.0))
+                }
+                v.spacer("above drives", .Fill, fixed(8.0))
+                v.row("drives title", ui.Box { align: .Center, h: fixed(20.0) }) { mut v =>
+                    caption(mut v, "title", "Drives", .Fill, heading)
+                    caption(mut v, "hint", "Click a drive to scan it", .Hug, hint)
+                }
+                v.spacer("under title", .Fill, fixed(14.0))
+                if app.drives.len() > 0 {
+                    let card = v.style(ui.Style { bg: .Some(ink(colors.card)), border_w: 1.0, border: .Some(ink(colors.card_border)), radius: 4.0, clip_children: true })
+                    let height = app.drives.len().to_f32() * 56.0 + 2.0
+                    v.col("drives", ui.Box { style: card, h: fixed(height), pad: ui.Insets.all(1.0) }) { mut v =>
+                        for at in 0..app.drives.len() { drive_row(mut v, art, at, app.drives[at], width - 2.0, at + 1 == app.drives.len()) }
+                    }
+                    v.spacer("under drives", .Fill, fixed(14.0))
+                }
+                button(mut v, art, "choose", Button { label: "Choose folder…", icon: .Some((.OpenFolder, 16)) }, .Browse)
+                if app.recent.len() > 0 {
+                    v.spacer("above recent", .Fill, fixed(28.0))
+                    v.text_box("recent title", "Recent", .Fill, fixed(20.0), heading)
+                    v.spacer("under recent", .Fill, fixed(14.0))
+                    let today = now()
+                    for at in 0..app.recent.len() { recent_row(mut v, art, at, app.recent[at], when(app.recent[at].time, today), width) }
+                }
+            }
+        }
+    }
+}
+
+priv fn banner(mut v: ui.View<Msg>, art: Art) {
+    let colors = art.colors
+    let style = v.style(ui.Style { bg: .Some(ink(colors.banner)), border_w: 1.0, border: .Some(ink(colors.banner_line)), radius: 4.0 })
+    let text = lettering(mut v, colors.banner_text, regular(), .Left)
+    v.row("banner", ui.Box { style, h: fixed(56.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.col("mark", ui.Box { w: fixed(16.0), h: .Fill, pad: insets(0.0, 13.0, 0.0, 0.0) }) { mut v => draw_icon(mut v, art, "icon", .Warning, 16, 1.0) }
+        v.text_box("text", "Scanning reads the NTFS index directly, which needs administrator rights. When you start a scan, FileHarbor offers to restart as administrator.", .Fill, .Hug, text)
+        button(mut v, art, "elevate", Button { label: "Restart as administrator", look: .Banner }, .Elevate)
+        button(mut v, art, "dismiss", Button { icon: .Some((.Close, 12)), look: .Close, width: fixed(28.0) }, .Dismiss)
+    }
+}
+
+/// A drive that is nearly full stands out.
+pub fn usage_color(colors: Palette, used: u64, total: u64) -> u32 {
+    let fraction = if total == 0 { 0.0 } else { used.to_f64() / total.to_f64() }
+    if fraction >= 0.9 { colors.full } else if fraction >= 0.75 { colors.filling } else { colors.usage }
+}
+
+priv fn drive_row(mut v: ui.View<Msg>, art: Art, at: u64, drive: Drive, width: f32, last: bool) {
+    let colors = art.colors
+    let look = ui.Style { bg: .Some(ink(colors.card)) }
+    if drive.supported { look.hover_bg = .Some(ink(colors.card_hover)) }
+    let style = v.style(look)
+    let name = lettering(mut v, if drive.supported { colors.text } else { colors.secondary }, semibold(13.0), .Left)
+    let kind = lettering(mut v, colors.secondary, regular(), .Left)
+    let used = lettering(mut v, colors.muted, regular(), .Left)
+    let free = lettering(mut v, colors.muted, regular(), .Right)
+    let link = lettering(mut v, colors.link, regular(), .Right)
+    let track = v.style(ui.Style { bg: .Some(ink(colors.track)), radius: 2.0 })
+    let level = v.style(ui.Style { bg: .Some(ink(usage_color(colors, drive.used, drive.total))), radius: 2.0 })
+    let line = filled(mut v, colors.card_line)
+    // 14 + icon 22 + 14, name 150 + 14, then the bar, then 14 + link 70 + 14.
+    let bar = std.num.max(width - 50.0 - 164.0 - 98.0, 0.0)
+    v.stack_ix(at, ui.Box { style, h: fixed(56.0) }) { mut v =>
+        v.row("cells", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            draw_icon(mut v, art, "icon", .Drive, 22, 1.0)
+            v.spacer("after icon", fixed(14.0), .Fill)
+            v.col("name", ui.Box { w: fixed(150.0), h: .Fill, pad: insets(0.0, 10.0, 0.0, 0.0) }) { mut v =>
+                v.text_box("name", drive.name, .Fill, fixed(18.0), name)
+                v.text_box("kind", drive.kind, .Fill, fixed(18.0), kind)
+            }
+            v.spacer("after name", fixed(14.0), .Fill)
+            v.col("usage", ui.Box { w: fixed(bar), h: .Fill, pad: insets(0.0, 13.0, 0.0, 0.0) }) { mut v =>
+                v.stack("bar", ui.Box { style: track, h: fixed(8.0) }) { mut v =>
+                    let share = drive.used.to_f32() / std.num.max(drive.total, 1).to_f32()
+                    v.rect("level", ui.Box { style: level, w: fixed(bar * std.num.min(share, 1.0)), h: fixed(8.0) })
+                }
+                v.spacer("gap", .Fill, fixed(5.0))
+                v.row("texts", ui.Box { align: .Center, h: fixed(16.0) }) { mut v =>
+                    caption(mut v, "used", "${short_size(drive.used)} used of ${short_size(drive.total)}", .Fill, used)
+                    caption(mut v, "free", "${short_size(drive.free)} free", .Hug, free)
+                }
+            }
+            v.spacer("after usage", fixed(14.0), .Fill)
+            caption(mut v, "link", if drive.supported { "Scan ›" } else { "" }, fixed(70.0), link)
+        }
+        if !last {
+            v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("line", ui.Box { style: line, h: fixed(1.0) }) }
+        }
+    }
+    if drive.supported { v.on_click(.ScanPath { path: drive.root.clone() }) }
+}
+
+priv fn recent_row(mut v: ui.View<Msg>, art: Art, at: u64, entry: Recent, day: str, width: f32) {
+    let colors = art.colors
+    let style = v.style(ui.Style { bg: .Some(ink(colors.window)), hover_bg: .Some(ink(colors.card_hover)) })
+    let path = lettering(mut v, colors.recent_text, regular(), .Left)
+    let size = lettering(mut v, colors.muted, regular(), .Right)
+    let date = lettering(mut v, colors.recent_date, regular(), .Right)
+    let line = filled(mut v, colors.recent_line)
+    v.col_at("recent", at, ui.Box { style, h: fixed(28.0) }) { mut v =>
+        v.row("cells", ui.Box { h: fixed(27.0), align: .Center }) { mut v =>
+            draw_icon(mut v, art, "icon", .Folder, 16, 1.0)
+            v.spacer("after icon", fixed(10.0), .Fill)
+            caption(mut v, "path", short_path(entry.path, width - 246.0), .Fill, path)
+            v.spacer("after path", fixed(10.0), .Fill)
+            caption(mut v, "size", short_size(entry.size), fixed(90.0), size)
+            caption(mut v, "date", day, fixed(120.0), date)
+        }
+        v.rect("line", ui.Box { style: line, h: fixed(1.0) })
+    }
+    v.on_click(.ScanPath { path: entry.path.clone() })
+}

@@ -1,0 +1,65 @@
+/// The only module of the window that calls Windows itself. It never opens anything for writing.
+namespace fileharbor.gui
+
+@derive(Copy)
+@repr(C)
+pub struct SystemTime {
+    year: u16 = 0
+    month: u16 = 0
+    weekday: u16 = 0
+    day: u16 = 0
+    rest: u64 = 0
+}
+
+@target(os: "windows")
+pub shareable extern service Windows {
+    fn logical_drives() -> u32 = "GetLogicalDrives";
+    fn error_mode(mode: u32) -> u32 = "SetErrorMode";
+    fn disk_space(@ptr root: [u16], mut available: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn volume_information(
+        @ptr root: [u16],
+        @ptr mut label: [u16],
+        label_size: u32,
+        serial: Option<std.ffi.Ptr<u8>>,
+        component: Option<std.ffi.Ptr<u8>>,
+        flags: Option<std.ffi.Ptr<u8>>,
+        @ptr mut system: [u16],
+        system_size: u32,
+    ) -> i32 = "GetVolumeInformationW";
+    fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn system_time(mut now: u64) -> () = "GetSystemTimeAsFileTime";
+    fn split_time(@ptr time: [u64], mut parts: SystemTime) -> i32 = "FileTimeToSystemTime";
+    fn local_time(zone: Option<std.ffi.Ptr<u8>>, universal: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTime";
+    fn module_path(module: u64, @ptr mut path: [u16], size: u32) -> u32 = "GetModuleFileNameW";
+    fn module_handle(name: Option<std.ffi.Ptr<u8>>) -> u64 = "GetModuleHandleW";
+    fn exit(code: u32) -> () = "ExitProcess";
+    fn thread() -> u32 = "GetCurrentThreadId";
+    fn is_admin() -> i32 = "IsUserAnAdmin";
+    fn execute(
+        owner: u64,
+        @ptr verb: [u16],
+        @ptr file: [u16],
+        @ptr parameters: [u16],
+        directory: Option<std.ffi.Ptr<u8>>,
+        show: i32,
+    ) -> i64 = "ShellExecuteW";
+    fn find_window(parent: u64, after: u64, @ptr class: [u16], title: Option<std.ffi.Ptr<u8>>) -> u64 = "FindWindowExW";
+    fn window_thread(window: u64, process: Option<std.ffi.Ptr<u8>>) -> u32 = "GetWindowThreadProcessId";
+    fn load_image(module: u64, id: u64, kind: u32, width: i32, height: i32, flags: u32) -> u64 = "LoadImageW";
+    fn send(window: u64, message: u32, first: u64, second: u64) -> u64 = "SendMessageW";
+    fn window_attribute(window: u64, attribute: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn move_pointer(file: u64, distance: i64, position: Option<std.ffi.Ptr<u8>>, origin: u32) -> i32 = "SetFilePointerEx";
+    fn read_file(file: u64, @ptr mut buffer: [u8], size: u32, mut read: u32, overlapped: Option<std.ffi.Ptr<u8>>) -> i32 = "ReadFile";
+    fn hash_start(
+        algorithm: u64,
+        mut hash: u64,
+        object: Option<std.ffi.Ptr<u8>>,
+        object_size: u32,
+        secret: Option<std.ffi.Ptr<u8>>,
+        secret_size: u32,
+        flags: u32,
+    ) -> i32 = "BCryptCreateHash";
+    fn hash_data(hash: u64, @ptr data: [u8], size: u32, flags: u32) -> i32 = "BCryptHashData";
+    fn hash_finish(hash: u64, @ptr mut digest: [u8], size: u32, flags: u32) -> i32 = "BCryptFinishHash";
+    fn hash_close(hash: u64) -> i32 = "BCryptDestroyHash";
+}

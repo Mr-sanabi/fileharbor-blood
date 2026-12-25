@@ -1,0 +1,75 @@
+/// `fileharbor --scan-root <folder> --scan-json <file>` writes the size of everything in a folder.
+///
+/// With FILEHARBOR_BENCHMARK_EVENTS set, the scan is timed by stage and one `model_ready` line is
+/// appended to that file. Its fields have the names and limits the Rust scanner uses.
+namespace fileharbor
+
+priv const EVENTS: str = "FILEHARBOR_BENCHMARK_EVENTS"
+
+@derive(Default)
+pub struct Arguments {
+    root: Option<str>
+    output: Option<str>
+}
+
+pub fn Arguments.parse(args: Vec<str>) -> Arguments fails { ScanError } {
+    let parsed: Arguments = std.Default.default()
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at]
+        if flag != "--scan-root" && flag != "--scan-json" { fail ScanError { message: "Unknown option $flag" } }
+        let .Some(value) = args.get_cloned(at + 1) else { fail ScanError { message: "Missing value for $flag" } }
+        if flag == "--scan-root" { parsed.root = .Some(value) } else { parsed.output = .Some(value) }
+        at += 2
+    }
+    parsed
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Win32 } {
+        try {
+            run(Arguments.parse(std.os.args())?)?
+            0
+        } catch {
+            ScanError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("Could not write $path: $kind")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(arguments: Arguments) needs { std.sys.Env, std.sys.Fs, Win32 } fails { ScanError, std.sys.IoError } {
+    let events = std.sys.Env.var(EVENTS)
+    let .Some(text) = arguments.root else { fail ScanError { message: "--scan-root is required" } }
+    if arguments.output.is_none() && events.is_none() { fail ScanError { message: "--scan-json is required" } }
+    let root = LocalPath.parse(text)?
+    let stages = Stages { enabled: events.is_some() }
+    let started = std.perf.now_ns()
+    let tree = scan(root, mut stages)?
+    let elapsed = std.perf.now_ns() - started
+    if events is .Some(path) { append_model_ready(path, tree, stages, elapsed)? }
+    if arguments.output is .Some(path) { write_tree(path, tree, elapsed.to_f64() / 1_000_000_000.0)? }
+}
+
+priv fn append_model_ready(path: str, tree: Tree, stages: Stages, elapsed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = tree.nodes[0]
+    let line = Vec.with_capacity_u8(512)
+    line.push_str("{\"event\":\"model_ready\",\"ns\":${std.perf.now_ns()},\"scanner\":\"MFT\",\"reader\":\"ioctl\"")
+    line.push_str(",\"files\":${root.files},\"folders\":${root.folders},\"errors\":${tree.errors},\"skipped\":${tree.skipped}")
+    write_flag(mut line, ",\"partial\":", root.partial)
+    write_flag(mut line, ",\"allocated_partial\":", root.allocated_partial)
+    line.push_str(",\"mft_read_ns\":${stages.mft_read},\"parse_ns\":${stages.parse},\"tree_ns\":${stages.tree}")
+    line.push_str(",\"aggregation_ns\":${stages.aggregation},\"scan_elapsed_ns\":$elapsed,\"logical_bytes\":")
+    write_size(mut line, root.logical)
+    line.push_str(",\"allocated_bytes\":")
+    write_size(mut line, root.allocated)
+    line.push_str("}\n")
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, line)?
+}

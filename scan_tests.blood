@@ -1,0 +1,44 @@
+namespace fileharbor
+
+priv fn path_of(text: str) -> str {
+    try { std.utf16.utf16_to_utf8_lossy(LocalPath.parse(text)?.path) } catch { ScanError { message } => "refused: $message" }
+}
+
+test "a scan root is normalized the way Windows paths are" {
+    assert path_of("c:\\") == "C:\\"
+    assert path_of("C:/a//b\\.\\c\\") == "C:\\a\\b\\c"
+    assert path_of("C:\\a\\..\\..\\Żółć-💾") == "C:\\Żółć-💾"
+    let refused: Vec<str> = ["", "C", "C:", "C:a", "\\\\server\\share", "\\\\?\\C:\\a", "1:\\a", "C:\\a:b"]
+    for text in refused { assert path_of(text).starts_with("refused") }
+}
+
+test "JSON preserves unpaired surrogates in distinct paths" {
+    let out: Vec<u8> = []
+    write_string(mut out, [0xd800, 0xd83d, 0xde80, 0xdc00, 92, 34, 10])
+    assert out.to_str()? == "\"\\ud800🚀\\udc00\\\\\\\"\\u000a\""
+}
+
+test "a tree is written with full paths and explicit unknown sizes" {
+    provide { std.sys.MemFs } {
+        let (tree, state) = test_tree()
+        state.add(mut tree, Node.new(wide("d"), .Some(0), true, .Some(0), .Some(0)), false)
+        state.add(mut tree, Node.new(wide("f"), .Some(1), false, .None, .Some(8)), false)
+        write_tree("out.json", tree, 0.5)?
+        let text = std.sys.Fs.read_text("out.json")?
+        assert text.starts_with("{\"scanner\":\"MFT\",\"reader\":\"ioctl\",\"elapsed_seconds\":0.5,\"errors\":0,\"skipped\":0,\"nodes\":[{\"path\":\"\",\"kind\":\"directory\",")
+        assert text.ends_with(",{\"path\":\"d\\\\f\",\"kind\":\"file\",\"size\":null,\"allocated\":8,\"files\":1,\"folders\":0,\"partial\":true,\"allocated_partial\":false,\"hardlink_alias\":false}]}\n")
+    }
+}
+
+test "arguments need a known option and a value" {
+    let parsed = Arguments.parse(["--scan-root", "C:\\", "--scan-json", "a.json"])?
+    assert parsed.root == .Some("C:\\") && parsed.output == .Some("a.json")
+    let refused: Vec<Vec<str>> = [["--scan-root"], ["--mft-reader", "raw"]]
+    for args in refused {
+        let accepted = try {
+            let _ = Arguments.parse(args)?
+            true
+        } catch { ScanError { .. } => false }
+        assert !accepted
+    }
+}

@@ -1,0 +1,6 @@
+.tools/
+.blood/
+out/
+*.exe
+*.pdb
+gui/scanner/

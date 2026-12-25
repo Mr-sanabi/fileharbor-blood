@@ -1,0 +1,396 @@
+/// The rows of the tree table: what is expanded, in which order, and what every cell shows.
+namespace fileharbor.gui
+
+/// Columns by what they show. The values are the bits of `Columns.hidden`.
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Size, Allocated, Share, Files, Folders, Modified }
+
+@derive(Copy)
+pub struct Order { pub column: Column, pub descending: bool }
+
+/// `files` marks the `[Files - N]` row of the folder `node`.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub node: u64
+    pub depth: u64
+    pub expanded: bool
+    pub files: bool
+}
+
+/// The files directly in one folder.
+@derive(Copy, Default)
+pub struct Summary {
+    logical: u64
+    allocated: u64
+    partial: bool
+    allocated_partial: bool
+    files: u64
+    newest: u32
+}
+
+/// A row across scans. The path tells hard links of one file apart.
+@derive(Eq)
+pub struct RowKey { reference: u64, files: bool, path: Vec<u16> }
+
+/// The rows to restore after a rescan of the same location.
+pub struct Layout {
+    serial: u64
+    selected: Option<RowKey>
+    top: Option<RowKey>
+    expanded: Map<(u64, bool), Vec<Vec<u16>>>
+    order: Order
+}
+
+pub struct View {
+    pub tree: fileharbor.Tree
+    pub root: str
+    /// The root's path, which starts every node path.
+    pub path: Vec<u16>
+    pub rows: Vec<Row>
+    pub order: Order
+    /// The newest change in each subtree, in minutes since 1601. 0 when no time is known.
+    newest: Vec<u32>
+    summaries: Map<u64, Summary>
+}
+
+/// Minutes since 1601 for a time in milliseconds since 1970.
+pub fn minutes(time: Option<i64>) -> u32 {
+    let .Some(known) = time else { return 0 }
+    let value = (known + 11_644_473_600_000) / 60_000
+    std.num.clamp(value, 1, std.u32.MAX.to_i64()).to_u32()
+}
+
+/// A parent always comes before its children, so one backward pass is enough.
+priv fn newest_changes(tree: fileharbor.Tree) -> Vec<u32> {
+    let newest = Vec.with_capacity<u32>(tree.nodes.len())
+    for node in tree.nodes { newest.push(minutes(node.modified)) }
+    let id = tree.nodes.len()
+    while id > 1 {
+        id -= 1
+        let .Some(parent) = tree.nodes[id].parent else { continue }
+        if newest[id] > newest[parent] { newest[parent] = newest[id] }
+    }
+    newest
+}
+
+/// Show a finished scan with its root open and the largest size on disk first.
+pub fn View.open(move tree: fileharbor.Tree, move root: str, move path: Vec<u16>) -> View needs { fileharbor.Win32 } {
+    let newest = newest_changes(tree)
+    let view = View {
+        tree: move tree
+        root: move root
+        path: move path
+        rows: [Row { node: 0, depth: 0, expanded: false, files: false }]
+        order: Order { column: .Allocated, descending: true }
+        newest: move newest
+        summaries: Map.new()
+    }
+    let _ = view.expand(0)
+    view
+}
+
+priv fn View.key(view: View, row: Row) -> RowKey {
+    RowKey {
+        reference: view.tree.nodes[row.node].reference
+        files: row.files
+        path: fileharbor.node_path(view.path, view.tree.nodes, row.node)
+    }
+}
+
+/// Remember the open folders and two rows, to find them again in a newer scan.
+pub fn View.layout(view: View, selected: u64, top: u64) -> Layout {
+    let expanded: Map<(u64, bool), Vec<Vec<u16>>> = Map.new()
+    for row in view.rows {
+        if !row.expanded { continue }
+        let RowKey { reference, files, path } = view.key(row)
+        let paths = expanded.lookup((reference, files)) ?? []
+        paths.push(move path)
+        expanded.insert((reference, files), move paths)
+    }
+    Layout {
+        serial: view.tree.serial
+        selected: if selected < view.rows.len() { .Some(view.key(view.rows[selected])) } else { .None }
+        top: if top < view.rows.len() { .Some(view.key(view.rows[top])) } else { .None }
+        expanded: move expanded
+        order: view.order
+    }
+}
+
+/// Reopen the folders of an earlier scan. Returns the new places of its two rows.
+pub fn View.restore(mut view: View, layout: Layout) -> (u64, u64) needs { fileharbor.Win32 } {
+    view.order = layout.order
+    if layout.serial != view.tree.serial {
+        view.rebuild([(0, false)])
+        return (0, 0)
+    }
+    let found = (0u64, 0u64)
+    let rows: Vec<Row> = []
+    let pending: Vec<Row> = [Row { node: 0, depth: 0, expanded: false, files: false }]
+    while pending.try_pop() is .Some(next) {
+        let row = next
+        let key = (view.tree.nodes[row.node].reference, row.files)
+        let open = layout.expanded.lookup(key)
+        let anchor = matches(layout.selected, key) || matches(layout.top, key)
+        if open.is_some() || anchor {
+            let whole = view.key(row)
+            if layout.selected is .Some(selected) && selected == whole { found.0 = rows.len() }
+            if layout.top is .Some(top) && top == whole { found.1 = rows.len() }
+            if open is .Some(paths) { row.expanded = paths.contains(whole.path) && view.expandable(row) }
+        }
+        rows.push(row)
+        if row.expanded { view.queue(row, mut pending) }
+    }
+    view.rows = move rows
+    found
+}
+
+priv fn matches(key: Option<RowKey>, short: (u64, bool)) -> bool {
+    if key is .Some(whole) { whole.reference == short.0 && whole.files == short.1 } else { false }
+}
+
+/// Add the rows under `row` to a stack, so that the first one is taken next.
+priv fn View.queue(mut view: View, row: Row, mut pending: Vec<Row>) needs { fileharbor.Win32 } {
+    let entries = view.entries(row)
+    let at = entries.len()
+    while at > 0 {
+        at -= 1
+        pending.push(entries[at])
+    }
+}
+
+priv fn View.rebuild(mut view: View, expanded: Vec<(u64, bool)>) needs { fileharbor.Win32 } {
+    let open: Set<(u64, bool)> = Set.new()
+    for key in expanded { let _ = open.insert(key) }
+    let rows: Vec<Row> = []
+    let pending: Vec<Row> = [Row { node: 0, depth: 0, expanded: false, files: false }]
+    while pending.try_pop() is .Some(next) {
+        let row = next
+        row.expanded = open.contains((row.node, row.files)) && view.expandable(row)
+        rows.push(row)
+        if row.expanded { view.queue(row, mut pending) }
+    }
+    view.rows = move rows
+}
+
+pub fn View.expandable(view: View, row: Row) -> bool {
+    row.files || view.tree.nodes[row.node].children.len() > 0
+}
+
+priv fn View.summarize(mut view: View, folder: u64) {
+    if view.summaries.contains(folder) { return }
+    let sum: Summary = std.Default.default()
+    for child in view.tree.nodes[folder].children {
+        let node = view.tree.nodes[child]
+        if node.directory { continue }
+        sum.files += 1
+        if node.logical is .Some(value) { sum.logical += value } else { sum.partial = true }
+        if node.allocated is .Some(value) { sum.allocated += value } else { sum.allocated_partial = true }
+        if node.partial { sum.partial = true }
+        if node.allocated_partial { sum.allocated_partial = true }
+        if view.newest[child] > sum.newest { sum.newest = view.newest[child] }
+    }
+    view.summaries.insert(folder, sum)
+}
+
+pub fn View.summary(view: View, folder: u64) -> Summary { view.summaries.lookup(folder) ?? std.Default.default() }
+
+/// The rows under a row, in display order. A folder with both subfolders and files lists its
+/// subfolders and one `[Files - N]` row, and that row lists the files.
+priv fn View.entries(mut view: View, row: Row) -> Vec<Row> needs { fileharbor.Win32 } {
+    let folders: u64 = 0
+    let total = view.tree.nodes[row.node].children.len()
+    for child in view.tree.nodes[row.node].children {
+        if view.tree.nodes[child].directory { folders += 1 }
+    }
+    let grouped = !row.files && folders > 0 && folders < total
+    if grouped { view.summarize(row.node) }
+    let entries = Vec.with_capacity<Row>(if grouped { folders + 1 } else { total })
+    for child in view.tree.nodes[row.node].children {
+        let directory = view.tree.nodes[child].directory
+        if row.files && directory || grouped && !directory { continue }
+        entries.push(Row { node: child, depth: row.depth + 1, expanded: false, files: false })
+    }
+    if grouped { entries.push(Row { node: row.node, depth: row.depth + 1, expanded: false, files: true }) }
+    view.sort_entries(mut entries)
+    entries
+}
+
+/// A sortable value of a row for a column other than the name.
+priv fn View.value(view: View, row: Row) -> Option<u64> {
+    if row.files {
+        let sum = view.summary(row.node)
+        return .Some(match view.order.column {
+            .Size => sum.logical
+            .Allocated | .Share => sum.allocated
+            .Files => sum.files
+            .Modified => sum.newest.to_u64()
+            _ => 0
+        })
+    }
+    let node = view.tree.nodes[row.node]
+    match view.order.column {
+        .Size => node.logical
+        .Allocated | .Share => node.allocated
+        .Files => .Some(node.files)
+        .Folders => .Some(node.folders)
+        .Modified => .Some(view.newest[row.node].to_u64())
+        .Name => .None
+    }
+}
+
+@derive(Copy)
+priv struct Keyed { value: Option<u64>, row: Row }
+
+priv fn View.sort_entries(view: View, mut entries: Vec<Row>) needs { fileharbor.Win32 } {
+    let descending = view.order.descending
+    if view.order.column == .Name {
+        entries.sort_unstable_by { a, b =>
+            // The `[Files - N]` row stays below the folders.
+            if a.files != b.files { return if a.files { .Greater } else { .Less } }
+            let order = compare_names(view.tree.nodes[a.node].name, view.tree.nodes[b.node].name)
+            match (if descending { order.reverse() } else { order }) {
+                .Equal => a.node.cmp(b.node)
+                other => other
+            }
+        }
+        return
+    }
+    let keyed = Vec.with_capacity<Keyed>(entries.len())
+    for row in entries { keyed.push(Keyed { value: view.value(row), row }) }
+    keyed.sort_unstable_by { a, b =>
+        let order = compare_values(a.value, b.value)
+        match (if descending { order.reverse() } else { order }) {
+            .Equal => a.row.node.cmp(b.row.node)
+            other => other
+        }
+    }
+    for at in 0..keyed.len() { entries[at] = keyed[at].row }
+}
+
+/// Unknown values sort below every known one.
+priv fn compare_values(a: Option<u64>, b: Option<u64>) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => .Greater
+        (.None, .Some(_)) => .Less
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn compare_names(a: [u16], b: [u16]) -> Ordering needs { fileharbor.Win32 } {
+    let result = fileharbor.Win32.compare_ordinal(a, a.len().to_i32(), b, b.len().to_i32(), 1)
+    if result == 1 { .Less } else if result == 3 { .Greater } else { .Equal }
+}
+
+pub fn View.expand(mut view: View, index: u64) -> bool needs { fileharbor.Win32 } {
+    if index >= view.rows.len() { return false }
+    let row = view.rows[index]
+    if row.expanded || !view.expandable(row) { return false }
+    let entries = view.entries(row)
+    let rows = Vec.with_capacity<Row>(view.rows.len() + entries.len())
+    for at in 0..index + 1 { rows.push(view.rows[at]) }
+    rows[index].expanded = true
+    for entry in entries { rows.push(entry) }
+    for at in index + 1..view.rows.len() { rows.push(view.rows[at]) }
+    view.rows = move rows
+    true
+}
+
+pub fn View.collapse(mut view: View, index: u64) -> bool {
+    if index >= view.rows.len() || !view.rows[index].expanded { return false }
+    let depth = view.rows[index].depth
+    view.rows[index].expanded = false
+    let end = index + 1
+    while end < view.rows.len() && view.rows[end].depth > depth { end += 1 }
+    let kept = index + 1
+    for at in end..view.rows.len() {
+        view.rows[kept] = view.rows[at]
+        kept += 1
+    }
+    view.rows.truncate(kept)
+    true
+}
+
+/// The row that holds this one, or the row itself at the top.
+pub fn View.parent_row(view: View, index: u64) -> u64 {
+    let at = index
+    while at > 0 {
+        at -= 1
+        if view.rows[at].depth < view.rows[index].depth { return at }
+    }
+    index
+}
+
+/// Sort by a column, or turn its order around. Returns the new place of row `selected`.
+pub fn View.sort(mut view: View, column: Column, selected: u64) -> u64 needs { fileharbor.Win32 } {
+    let same = view.order.column == column
+    view.order = Order { column, descending: if same { !view.order.descending } else { column != .Name } }
+    let marked = if selected < view.rows.len() { view.rows[selected] } else { view.rows[0] }
+    let open: Vec<(u64, bool)> = []
+    for row in view.rows { if row.expanded { open.push((row.node, row.files)) } }
+    view.rebuild(open)
+    for at in 0..view.rows.len() {
+        if view.rows[at].node == marked.node && view.rows[at].files == marked.files { return at }
+    }
+    0
+}
+
+/// The share of the parent's size on disk. The root has all of it.
+pub fn View.fraction(view: View, row: Row) -> Option<f64> {
+    let node = view.tree.nodes[row.node]
+    let own = if row.files { Option<u64>.Some(view.summary(row.node).allocated) } else { node.allocated }
+    let parent = if row.files { row.node } else { node.parent ?? row.node }
+    let .Some(total) = view.tree.nodes[parent].allocated else { return .None }
+    let .Some(part) = own else { return .None }
+    // An empty root still holds all of itself.
+    if total == 0 { return .Some(if parent == row.node && !row.files { 1.0 } else { 0.0 }) }
+    .Some(part.to_f64() / total.to_f64())
+}
+
+/// A name for the screen. An unpaired surrogate shows as a replacement character.
+pub fn readable(name: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(name) }
+
+pub fn View.name(view: View, row: Row) -> str {
+    if row.files { return "[Files - ${count(view.summary(row.node).files)}]" }
+    let node = view.tree.nodes[row.node]
+    let name = readable(node.name)
+    if node.hardlink_alias { name.push(" (hard link)") }
+    name
+}
+
+/// The text of a numeric column.
+pub fn View.number(view: View, row: Row, column: Column) -> str {
+    let node = view.tree.nodes[row.node]
+    if row.files {
+        let sum = view.summary(row.node)
+        return match column {
+            .Size => bytes(.Some(sum.logical), sum.partial)
+            .Allocated => bytes(.Some(sum.allocated), sum.allocated_partial)
+            .Files => counted(sum.files, sum.partial)
+            .Folders => "0"
+            _ => ""
+        }
+    }
+    match column {
+        .Size => bytes(node.logical, node.partial)
+        .Allocated => bytes(node.allocated, node.allocated_partial)
+        .Files => if node.directory { counted(node.files, node.partial) } else { "" }
+        .Folders => if node.directory { counted(node.folders, node.partial) } else { "" }
+        _ => ""
+    }
+}
+
+pub fn View.changed(view: View, row: Row) -> u32 {
+    if row.files { view.summary(row.node).newest } else { view.newest[row.node] }
+}
+
+/// The folder that the filters and the duplicate search look in: the row's own or the file's.
+pub fn View.folder(view: View, index: u64) -> u64 {
+    if index >= view.rows.len() { return 0 }
+    let id = view.rows[index].node
+    if view.tree.nodes[id].directory { id } else { view.tree.nodes[id].parent ?? 0 }
+}
+
+pub fn View.node_path(view: View, id: u64) -> str {
+    readable(fileharbor.node_path(view.path, view.tree.nodes, id))
+}

@@ -1,0 +1,414 @@
+/// The only module that calls Windows. Every handle here is opened for reading, and every call
+/// receives the exact length of the buffer it fills.
+namespace fileharbor
+
+priv const VOLUME_BLOCKED: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000
+priv const OPEN_REPARSE_NO_RECALL: u32 = 0x0030_0000
+priv const BACKUP_SEMANTICS: u32 = 0x0200_0000
+priv const READ_ATTRIBUTES: u32 = 0x80
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+priv const VOLUME_NAME_NONE: u32 = 4
+priv const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+// Information classes of GetFileInformationByHandleEx.
+priv const BASIC_INFO: u32 = 0
+priv const STANDARD_INFO: u32 = 1
+priv const COMPRESSION_INFO: u32 = 8
+priv const ATTRIBUTE_TAG_INFO: u32 = 9
+priv const FILE_ID_INFO: u32 = 18
+
+/// MEMORYSTATUSEX.
+@derive(Copy)
+@repr(C)
+pub struct MemoryStatus {
+    size: u32 = 64
+    load: u32 = 0
+    total_physical: u64 = 0
+    available_physical: u64 = 0
+    total_commit: u64 = 0
+    available_commit: u64 = 0
+    total_virtual: u64 = 0
+    available_virtual: u64 = 0
+    available_extended_virtual: u64 = 0
+}
+
+/// FILE_ID_DESCRIPTOR holding a 64-bit file ID.
+@derive(Copy)
+@repr(C)
+pub struct FileIdDescriptor {
+    size: u32 = 24
+    kind: u32 = 0
+    id: u64
+    id_high: u64 = 0
+}
+
+@target(os: "windows")
+pub extern service Win32 {
+    fn last_error() -> u32 = "GetLastError";
+    fn memory_status(mut status: MemoryStatus) -> i32 = "GlobalMemoryStatusEx";
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn device_control(
+        handle: u64,
+        code: u32,
+        @ptr input: [u64],
+        input_length: u32,
+        @ptr mut output: [u8],
+        output_length: u32,
+        mut transferred: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn create_file(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 = "CreateFileW";
+    fn open_file_by_id(
+        volume: u64,
+        id: FileIdDescriptor,
+        access: u32,
+        share: u32,
+        security: Option<std.ffi.Ptr<u8>>,
+        flags: u32,
+    ) -> u64 = "OpenFileById";
+    fn file_information(handle: u64, class: u32, @ptr mut info: [u64], length: u32) -> i32 = "GetFileInformationByHandleEx";
+    fn final_path(handle: u64, @ptr mut path: [u16], length: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn compare_ordinal(@ptr first: [u16], first_length: i32, @ptr second: [u16], second_length: i32, ignore_case: i32) -> i32 = "CompareStringOrdinal";
+    fn map_string(
+        @ptr locale: [u16],
+        flags: u32,
+        @ptr source: [u16],
+        source_length: i32,
+        @ptr mut destination: [u16],
+        destination_length: i32,
+        version: Option<std.ffi.Ptr<u8>>,
+        reserved: Option<std.ffi.Ptr<u8>>,
+        sort_handle: i64,
+    ) -> i32 = "LCMapStringEx";
+}
+
+/// What Windows reports about one file.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub logical: u64
+    pub allocated: u64
+    pub modified: Option<i64>
+}
+
+/// Reads the last Windows error, so it has to follow the failed call directly.
+priv fn os_error(operation: str) -> ScanError needs { Win32 } {
+    let code = Win32.last_error()
+    let advice = if code == 5 || code == 1314 { "Run FileHarbor as administrator to read the NTFS volume. " } else { "" }
+    ScanError { message: "$advice$operation: Windows error (os error $code)" }
+}
+
+/// Memory that can be used without paging, or `.None` when Windows cannot report it.
+pub fn available_memory() -> Option<u64> needs { Win32 } {
+    let status = MemoryStatus {}
+    if Win32.memory_status(mut status) == 0 { return .None }
+    .Some(std.num.min(status.available_physical, status.available_commit))
+}
+
+pub fn case_equal(first: [u16], second: [u16]) -> bool needs { Win32 } {
+    if first.len() > std.i32.MAX.to_u64() || second.len() > std.i32.MAX.to_u64() { return false }
+    Win32.compare_ordinal(first, first.len().to_i32(), second, second.len().to_i32(), 1) == 2
+}
+
+pub fn invariant_lowercase(path: [u16]) -> Vec<u16> needs { Win32 } fails { ScanError } {
+    if path.len() > std.i32.MAX.to_u64() { fail ScanError { message: "NTFS path is too long for lowercase mapping" } }
+    let length = path.len().to_i32()
+    let invariant: [u16; 1] = [0]
+    let lowercase: u32 = 0x100
+    let query: [u16; 1] = [0]
+    let needed = Win32.map_string(invariant, lowercase, path, length, mut query, 0, .None, .None, 0)
+    if needed <= 0 { fail os_error("NTFS path lowercase mapping failed") }
+    let mapped = Vec.filled<u16>(needed.to_u64(), 0)
+    let written = Win32.map_string(invariant, lowercase, path, length, mut mapped.view_of_mut(), needed, .None, .None, 0)
+    if written <= 0 { fail os_error("NTFS path lowercase mapping failed") }
+    mapped.truncate(written.to_u64())
+    mapped
+}
+
+/// An open file or volume handle.
+pub linear struct Handle {
+    priv raw: u64
+}
+
+pub fn Handle.close(move handle: Handle) needs { Win32 } {
+    let Handle { raw } = move handle
+    let _ = Win32.close_handle(raw)
+}
+
+/// `path` has no terminator yet.
+priv fn open_path(path: [u16], access: u32, share: u32, flags: u32) -> Handle needs { Win32 } fails { ScanError } {
+    let wide = Vec.with_capacity<u16>(path.len() + 1)
+    for unit in path {
+        if unit == 0 { fail ScanError { message: "NTFS path contains a null character" } }
+        wide.push(unit)
+    }
+    wide.push(0)
+    let raw = Win32.create_file(wide, access, share, .None, OPEN_EXISTING, flags, 0)
+    if raw == INVALID_HANDLE { fail os_error("Read-only NTFS open failed") }
+    Handle { raw }
+}
+
+/// The first words of one information class. `length` is the size of its Windows structure.
+priv fn information(handle: Handle, class: u32, length: u32) -> [u64; 5] needs { Win32 } fails { ScanError } {
+    let info: [u64; 5] = [0, 0, 0, 0, 0]
+    if Win32.file_information(handle.raw, class, mut info, length) == 0 {
+        fail os_error("Read-only NTFS metadata query failed")
+    }
+    info
+}
+
+pub fn metrics(volume: Handle, reference: u64, cloud: bool) -> Metrics needs { Win32 } fails { ScanError } {
+    // FILE_READ_ATTRIBUTES, share all, and suppress reparse traversal and recall.
+    let raw = Win32.open_file_by_id(volume.raw, FileIdDescriptor { id: reference }, READ_ATTRIBUTES, SHARE_ALL, .None, OPEN_REPARSE_NO_RECALL)
+    if raw == INVALID_HANDLE { fail os_error("Read-only NTFS metadata open by file ID failed") }
+    let file = Handle { raw }
+    defer Handle.close(move file)
+    let basic = information(file, BASIC_INFO, 40)?
+    let attributes = basic[4].to_u32()
+    // Windows can hide the cloud reparse point from this process.
+    let blocked: u32 = if cloud { 0 } else { VOLUME_BLOCKED }
+    if attributes & (blocked | 0x10) != 0 { fail ScanError { message: "File is unavailable or has become a reparse point" } }
+    let standard = information(file, STANDARD_INFO, 24)?
+    // The word after both sizes holds the link count, the pending deletion and the directory flag.
+    if standard[2] >> 32 & 0xffff != 0 || standard[1].to_i64() < 0 { fail ScanError { message: "File changed during scan" } }
+    let allocated = if attributes & (0x200 | 0x800) != 0 {
+        information(file, COMPRESSION_INFO, 16)?[0]
+    } else {
+        standard[0]
+    }
+    if allocated.to_i64() < 0 { fail ScanError { message: "File allocation is unavailable" } }
+    let written = basic[2]
+    let modified = if written.to_i64() < 0 { Option<i64>.None } else { timestamp(written) }
+    Metrics { logical: standard[1], allocated, modified }
+}
+
+priv fn open_path_metadata(path: [u16]) -> Handle needs { Win32 } fails { ScanError } {
+    let extended: Vec<u16> = [92, 92, 63, 92]
+    for unit in path { extended.push(unit) }
+    open_path(extended, READ_ATTRIBUTES, SHARE_ALL, OPEN_REPARSE_NO_RECALL | BACKUP_SEMANTICS)?
+}
+
+priv fn file_reference(file: Handle, serial: u64) -> u64 needs { Win32 } fails { ScanError } {
+    let tag = information(file, ATTRIBUTE_TAG_INFO, 8)?[0]
+    let standard = information(file, STANDARD_INFO, 24)?
+    let attributes = tag.to_u32()
+    if attributes & VOLUME_BLOCKED != 0 && !is_cloud((tag >> 32).to_u32()) || standard[2] >> 32 & 0xff != 0 {
+        fail ScanError { message: "Path is unavailable or has become a reparse point" }
+    }
+    let info = information(file, FILE_ID_INFO, 24)?
+    if info[0] != serial || info[2] != 0 { fail ScanError { message: "The path does not match the selected NTFS volume" } }
+    info[1]
+}
+
+pub fn path_reference(path: [u16], serial: u64) -> u64 needs { Win32 } fails { ScanError } {
+    let file = open_path_metadata(path)?
+    defer Handle.close(move file)
+    file_reference(file, serial)?
+}
+
+pub fn verify_scan_root(path: [u16], expected: [u16], serial: u64, reference: u64) needs { Win32 } fails { ScanError } {
+    let file = open_path_metadata(path)?
+    defer Handle.close(move file)
+    if file_reference(file, serial)? != reference {
+        fail ScanError { message: "Win32 could not confirm the selected NTFS directory reference" }
+    }
+    // The full reference verifies the volume and directory. The normalized path
+    // also reveals a junction in an ancestor that still leads to that directory.
+    let actual = Vec.filled<u16>(expected.len() + 1, 0)
+    let capacity = actual.len().to_u32()
+    let count = Win32.final_path(file.raw, mut actual.view_of_mut(), capacity, VOLUME_NAME_NONE).to_u64()
+    if count == 0 { fail os_error("Win32 could not resolve the selected directory path") }
+    if count != expected.len() || actual.view_of()[..count] != expected {
+        fail ScanError { message: "The path to the selected directory changed during the scan. Verify the path before scanning again." }
+    }
+}
+
+// ---- The volume itself ----
+
+priv const VOLUME_DATA: u32 = 0x90064
+priv const FILE_RECORD: u32 = 0x90068
+priv const GENERIC_READ: u32 = 0x8000_0000
+priv const SHARE_READ_WRITE: u32 = 3
+/// NTFS supports at most 2^32 - 1 files. Memory limits used records separately.
+priv const MAX_RECORDS: u64 = 0xffff_ffff
+/// Each extra pass reads only the records added during the previous one.
+priv const GROWTH_PASSES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Geometry {
+    serial: u64
+    sector: u64
+    cluster: u64
+    record: u64
+    clusters: u64
+    valid: u64
+    start: u64
+    major: u16
+    minor: u16
+}
+
+pub fn Geometry.decode(data: [u8]) -> Geometry fails { ScanError } {
+    if data.len() < 104 || u32_at(data, 96) < 8u64 || u32_at(data, 96) > data.len() - 96 {
+        fail ScanError { message: "NTFS volume geometry or version is incomplete" }
+    }
+    let g = Geometry {
+        serial: u64_at(data, 0)
+        sector: u32_at(data, 40).to_u64()
+        cluster: u32_at(data, 44).to_u64()
+        record: u32_at(data, 48).to_u64()
+        clusters: u64_at(data, 16)
+        valid: u64_at(data, 56)
+        start: u64_at(data, 64)
+        major: u16_at(data, 100)
+        minor: u16_at(data, 102)
+    }
+    if g.major != 3
+        || g.minor > 1
+        || g.sector != 512
+        || g.record < 512
+        || g.record > 65536
+        || !power_of_two(g.record)
+        || !power_of_two(g.cluster)
+        || g.cluster % g.record != 0
+        || g.start == 0
+        || g.start >= g.clusters
+        || g.valid % g.record != 0
+        || g.count() < 6
+        || g.count() > MAX_RECORDS
+        || g.clusters > std.u64.MAX / g.cluster
+    {
+        fail ScanError { message: "Unsupported geometry, NTFS version or oversized MFT" }
+    }
+    g
+}
+
+priv fn power_of_two(value: u64) -> bool { value != 0 && value & (value - 1) == 0 }
+
+pub fn Geometry.count(g: Geometry) -> u64 { g.valid / g.record }
+
+/// Confirm that `now` describes the same volume with an equal or longer MFT.
+pub fn Geometry.check_growth(g: Geometry, now: Geometry) fails { ScanError } {
+    let same_length = Geometry { valid: g.valid, ..now }
+    if same_length != g || now.valid < g.valid {
+        fail ScanError { message: "MFT geometry changed during enumeration" }
+    }
+}
+
+/// Open the volume of a drive letter for reading.
+pub fn open_volume(drive: u8) -> Handle needs { Win32 } fails { ScanError } {
+    let root: [u16; 4] = [drive.to_u16(), ':', '\\', 0]
+    let kind = Win32.drive_type(root)
+    if kind != 2 && kind != 3 { fail ScanError { message: "Select a local fixed or removable NTFS volume" } }
+    let device: [u16; 6] = ['\\', '\\', '.', '\\', drive.to_u16(), ':']
+    open_path(device, GENERIC_READ, SHARE_READ_WRITE, 0)?
+}
+
+priv fn control(volume: Handle, code: u32, input: [u64], mut output: [u8]) -> u64 needs { Win32 } fails { ScanError } {
+    let transferred: u32 = 0
+    let input_length = (8 * input.len()).to_u32()
+    let capacity = output.len()
+    if Win32.device_control(volume.raw, code, input, input_length, mut output, capacity.to_u32(), mut transferred, .None) == 0 {
+        fail os_error(if code == FILE_RECORD { "MFT record IOCTL failed" } else { "NTFS volume geometry IOCTL failed" })
+    }
+    if transferred > capacity { fail ScanError { message: "Invalid NTFS IOCTL reply size" } }
+    transferred.to_u64()
+}
+
+pub fn geometry(volume: Handle) -> Geometry needs { Win32 } fails { ScanError } {
+    let response = Vec.zeroed_u8(4096)
+    let transferred = control(volume, VOLUME_DATA, [], mut response.view_of_mut())?
+    Geometry.decode(response.view_of()[..transferred])?
+}
+
+/// Read the used record at or below `number` into `buffer`, after a 12-byte header.
+priv fn file_record(volume: Handle, g: Geometry, number: u64, mut buffer: [u8]) -> u64 needs { Win32 } fails { ScanError } {
+    let input: [u64; 1] = [number]
+    let transferred = control(volume, FILE_RECORD, input, mut buffer)?
+    if transferred < 12 + g.record || u32_at(buffer, 8) != g.record {
+        fail ScanError { message: "Invalid MFT record IOCTL reply length" }
+    }
+    let reference = u64_at(buffer, 0)
+    if reference & INDEX_MASK > number { fail ScanError { message: "MFT record IOCTL returned an out-of-range record" } }
+    reference
+}
+
+/// Time spent inside volume reads. Nothing is timed unless a benchmark asks for it.
+@derive(Copy)
+pub struct ReadClock {
+    enabled: bool = false
+    spent: u64 = 0
+}
+
+pub fn ReadClock.start(clock: ReadClock) -> u64 { if clock.enabled { std.perf.now_ns() } else { 0 } }
+
+pub fn ReadClock.stop(mut clock: ReadClock, started: u64) {
+    if clock.enabled { clock.spent += std.perf.now_ns() - started }
+}
+
+/// Add every used record to the index. A record that cannot be decoded counts as lost.
+/// Returns `false` when the MFT grew and some of its new records were not read.
+pub fn read_records(
+    volume: Handle,
+    g: Geometry,
+    mut clock: ReadClock,
+    mut index: Index,
+    limit: u64,
+) -> bool needs { Win32 } fails { ScanError } {
+    let buffer = Vec.zeroed_u8(g.record + 15)
+    follow_growth(g) { low, high =>
+        enumerate_down(low, high) { number =>
+            let started = clock.start()
+            let reference = file_record(volume, g, number, mut buffer.view_of_mut())?
+            clock.stop(started)
+            let ordinal = reference & INDEX_MASK
+            if ordinal >= low {
+                index.accept(ordinal, ioctl_record(reference, mut buffer.slice_mut(12, 12 + g.record)), limit)?
+            }
+            ordinal
+        }?
+        let started = clock.start()
+        let now = geometry(volume)?
+        clock.stop(started)
+        now
+    }?
+}
+
+/// `pass` reads the records in a range and then returns the current geometry.
+pub fn follow_growth(initial: Geometry, pass: (u64, u64) -> Geometry fails E) -> bool fails { ScanError, E } {
+    let low: u64 = 0
+    let high = initial.count()
+    for _ in 0..GROWTH_PASSES {
+        let now = pass(low, high)?
+        initial.check_growth(now)?
+        if now.count() < high { fail ScanError { message: "MFT geometry changed during enumeration" } }
+        if now.count() == high { return true }
+        low = high
+        high = now.count()
+    }
+    false
+}
+
+/// `visit` handles the used record at or below a number and returns its ordinal,
+/// which can precede the range.
+pub fn enumerate_down(low: u64, high: u64, visit: u64 -> u64 fails E) fails E {
+    let end = high
+    while end > low {
+        end = visit(end - 1)?
+    }
+}
+
+/// `.None` reports a record that could not be decoded.
+pub fn ioctl_record(reference: u64, mut data: [u8]) -> Option<Record> {
+    let record = try { decode(mut data, RecordForm {})? } catch { ScanError { .. } => return .None }
+    if reference >> 48 != 0 && reference >> 48 != record.sequence { return .None }
+    .Some(record)
+}

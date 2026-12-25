@@ -1,0 +1,163 @@
+namespace fileharbor
+
+priv fn put(mut target: Vec<u8>, offset: u64, bytes: [u8]) {
+    for index in 0..bytes.len() { target[offset + index] = bytes[index] }
+}
+
+/// "żółć-💾" in UTF-16.
+priv const UNICODE_NAME: [u16; 7] = [0x17c, 0xf3, 0x142, 0x107, 0x2d, 0xd83d, 0xdcbe]
+
+priv const UNICODE_PARENT: u64 = (7 << 48) | 25
+
+/// A 1024-byte protected record with one name and one junction tag.
+priv fn protected_record() -> Vec<u8> {
+    let data = Vec.zeroed_u8(1024)
+    let units = UNICODE_NAME.len()
+    let name_length = (24 + 66 + 2 * units + 7) & ~7u64
+    let name: u64 = 56
+    let reparse = name + name_length
+    put(mut data, 0, b"FILE")
+    data.put_u16_le(4, 48)
+    data.put_u16_le(6, 3)
+    data.put_u16_le(16, 9)
+    data.put_u16_le(18, 1)
+    data.put_u16_le(20, name.to_u16())
+    data.put_u16_le(22, 1)
+    data.put_u32_le(24, (reparse + 36).to_u32())
+    data.put_u32_le(28, 1024)
+    data.put_u16_le(48, 42)
+    data.put_u16_le(510, 42)
+    data.put_u16_le(1022, 42)
+    data.put_u32_le(name, 0x30)
+    data.put_u32_le(name + 4, name_length.to_u32())
+    data.put_u32_le(name + 16, (66 + 2 * units).to_u32())
+    data.put_u16_le(name + 20, 24)
+    data.put_u64_le(name + 24, UNICODE_PARENT)
+    data[name + 24 + 64] = units.to_u8()
+    data[name + 24 + 65] = 3
+    for index in 0..units { data.put_u16_le(name + 24 + 66 + 2 * index, UNICODE_NAME[index]) }
+    data.put_u32_le(reparse, 0xc0)
+    data.put_u32_le(reparse + 4, 32)
+    data.put_u32_le(reparse + 16, 8)
+    data.put_u16_le(reparse + 20, 24)
+    data.put_u32_le(reparse + 24, 0xa000_0003)
+    data.put_u32_le(reparse + 32, std.u32.MAX)
+    data
+}
+
+/// A record whose only attribute is a nonresident DATA with the given sizes and mapping pairs.
+priv fn data_record(flags: u16, highest: i64, sizes: [u64; 4], runs: [u8]) -> Vec<u8> {
+    let data = Vec.zeroed_u8(1024)
+    let attribute: u64 = 56
+    let end = attribute + 80
+    put(mut data, 0, b"FILE")
+    data.put_u16_le(16, 1)
+    data.put_u16_le(18, 1)
+    data.put_u16_le(20, attribute.to_u16())
+    data.put_u16_le(22, 1)
+    data.put_u32_le(24, (end + 8).to_u32())
+    data.put_u32_le(28, 1024)
+    data.put_u32_le(attribute, 0x80)
+    data.put_u32_le(attribute + 4, 80)
+    data[attribute + 8] = 1
+    data.put_u16_le(attribute + 12, flags)
+    data.put_u64_le(attribute + 24, highest.to_u64())
+    data.put_u16_le(attribute + 32, 72)
+    for index in 0..sizes.len() { data.put_u64_le(attribute + 40 + 8 * index, sizes[index]) }
+    put(mut data, attribute + 72, runs)
+    data.put_u32_le(end, std.u32.MAX)
+    data
+}
+
+priv const PLAIN: RecordForm = RecordForm {}
+
+priv const PROTECTED: RecordForm = RecordForm { protected: true }
+
+priv const HEADER: RecordForm = RecordForm { mft_header: true }
+
+/// The message a record is refused with, or "" when it decodes.
+priv fn refusal(source: Vec<u8>, form: RecordForm) -> str {
+    let data = source.clone()
+    try {
+        let _ = decode(mut data.view_of_mut(), form)?
+        ""
+    } catch { ScanError { message } => message.clone() }
+}
+
+test "protected record decodes unicode, parent sequence and reparse tag" {
+    let data = protected_record()
+    let torn = data.clone()
+    torn[1022] = 0
+    assert refusal(torn, PROTECTED).contains("update-sequence mismatch")
+    let record = decode(mut data.view_of_mut(), PROTECTED)?
+    assert record.sequence == 9
+    assert record.names.len() == 1
+    assert record.names[0].parent == UNICODE_PARENT
+    assert record.names[0].namespace_id == 3
+    assert record.names[0].text.view_of() == UNICODE_NAME[..]
+    assert record.reparse_tag == .Some(0xa000_0003)
+}
+
+test "encrypted data keeps its sizes without unsupported flags" {
+    // The fourth value is only an allocation total for sparse or compressed data.
+    let encrypted = data_record(DATA_ENCRYPTED, 0, [4096, 100, 100, 7], [0x11, 1, 10, 0])
+    let plain = decode(mut encrypted.view_of_mut(), PLAIN)?
+    assert plain.logical == .Some(100) && plain.allocated == .Some(4096)
+    assert plain.data_flags == 0
+
+    let sparse = data_record(DATA_ENCRYPTED | DATA_SPARSE, 0, [8192, 8000, 100, 4096], [0x11, 1, 10, 0])
+    let record = decode(mut sparse.view_of_mut(), PLAIN)?
+    assert record.logical == .Some(8000) && record.allocated == .Some(4096)
+    assert record.data_flags == DATA_SPARSE
+}
+
+test "empty nonresident sparse and compressed data is valid" {
+    let kinds: Vec<u16> = [0, DATA_SPARSE, DATA_COMPRESSED]
+    for flags in kinds {
+        let data = data_record(flags, -1, [0, 0, 0, 0], [0])
+        let record = decode(mut data.view_of_mut(), PLAIN)?
+        assert record.logical == .Some(0) && record.allocated == .Some(0)
+    }
+}
+
+test "split data takes its sizes from the first part only" {
+    let first = data_record(0, 0, [8192, 8000, 8000, 0], [0x11, 1, 10, 0])
+    first.put_u64_le(32, (1 << 48) | 40)
+    let next = first.clone()
+    next.put_u64_le(56 + 16, 1)
+    next.put_u64_le(56 + 24, 1)
+    let detached = next.clone()
+    detached.put_u64_le(32, 0)
+
+    let record = decode(mut first.view_of_mut(), PLAIN)?
+    assert record.logical == .Some(8000) && record.allocated == .Some(8192)
+    let later = decode(mut next.view_of_mut(), PLAIN)?
+    assert later.logical.is_none() && later.allocated.is_none()
+    let alone = decode(mut detached.view_of_mut(), PLAIN)?
+    assert alone.logical.is_none() && alone.allocated.is_none()
+}
+
+test "unsupported data leaves sizes unknown but still rejects the MFT header" {
+    let unsupported = data_record(0x2000, 0, [4096, 100, 100, 0], [0x11, 1, 10, 0])
+    let uninitialized = data_record(0, 0, [4096, 100, 101, 0], [0x11, 1, 10, 0])
+    for source in [unsupported, uninitialized] {
+        let data = source.clone()
+        let record = decode(mut data.view_of_mut(), PLAIN)?
+        assert record.logical.is_none() && record.allocated.is_none()
+        assert record.sequence == 1 && record.data_flags == 0
+        assert refusal(source, HEADER) != ""
+    }
+}
+
+/// The runs of a mapping, or `.None` when it is refused.
+priv fn runs_of(pairs: [u8], expected: u64) -> Option<Vec<Extent>> {
+    try { .Some(decode_runs(pairs, expected)?) } catch { ScanError { .. } => .None }
+}
+
+test "runlist requires declared coverage and supports a negative relative LCN" {
+    let pairs: Vec<u8> = [0x11, 3, 10, 0x11, 4, 246, 0]
+    let expected: Vec<Extent> = [Extent { start: 10, count: 3 }, Extent { start: 0, count: 4 }]
+    assert runs_of(pairs, 7) == .Some(expected)
+    assert runs_of(pairs, 8).is_none()
+    assert runs_of([0x01, 7, 0], 7).is_none()
+}

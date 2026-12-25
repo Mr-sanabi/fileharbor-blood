@@ -1,0 +1,25 @@
+namespace fileharbor.gui
+
+test "filters look at one folder with ordinary extension rules" {
+    let tree = fileharbor.Tree { nodes: [], serial: 1, errors: 0, skipped: 0 }
+    let root = add(mut tree, .None, "root", true, 0)
+    let folder = add(mut tree, .Some(root), "folder", true, 0)
+    let pdf = add(mut tree, .Some(folder), "invoice.PDF", false, 0)
+    let _ = add(mut tree, .Some(folder), ".pdf", false, 0)
+    let archive = add(mut tree, .Some(folder), "report.TAR.GZ", false, 0)
+    let image = add(mut tree, .Some(folder), ".visible.AvIf", false, 0)
+    let _ = add(mut tree, .Some(folder), "..png", false, 0)
+    let _ = add(mut tree, .Some(folder), "photos.png", true, 0)
+    let _ = add(mut tree, .Some(root), "outside.pdf", false, 0)
+    let nested = add(mut tree, .Some(folder), "nested", true, 0)
+    let _ = add(mut tree, .Some(nested), "nested.pdf", false, 0)
+
+    assert filter(tree, folder, extension_suffix(" .PdF ")) == [pdf]
+    assert filter(tree, folder, extension_suffix("tar.gz")) == [archive]
+    assert filter(tree, folder, .None) == [image]
+}
+
+test "bad extensions are refused" {
+    for text in ["", ".", "..pdf", "tar..gz", "../pdf", "doc:", "a\0b", "a/b"] { assert extension_suffix(text) is .None }
+    assert extension_suffix("pdf") == .Some(".pdf")
+}

@@ -1,0 +1,82 @@
+namespace fileharbor.gui
+
+/// A scanned node for a real file: its reference, size and time come from Windows.
+priv fn scanned(mut tree: fileharbor.Tree, parent: u64, path: str) -> u64 needs { fileharbor.Win32 } {
+    let handle = fileharbor.Win32.create_file(wide(path), 0x80, 7, .None, 3, 0, 0)
+    let basic: [u64; 5] = [0; 5]
+    let standard: [u64; 3] = [0; 3]
+    let identity: [u64; 3] = [0; 3]
+    let _ = fileharbor.Win32.file_information(handle, 0, mut basic, 40)
+    let _ = fileharbor.Win32.file_information(handle, 1, mut standard, 24)
+    let _ = fileharbor.Win32.file_information(handle, 18, mut identity, 24)
+    let _ = fileharbor.Win32.close_handle(handle)
+    let id = add(mut tree, .Some(parent), path, false, standard[1])
+    tree.nodes[id].reference = identity[1]
+    tree.nodes[id].modified = fileharbor.timestamp(basic[2])
+    id
+}
+
+priv fn contents(size: u64, middle: u8) -> Vec<u8> {
+    let data = Vec.filled<u8>(size, 7)
+    data[size / 2] = middle
+    data
+}
+
+test "equal files form a group and other files do not" {
+    provide { std.sys.Host, fileharbor.Win32, Windows } {
+        let dir = std.r#test.TempDir.with_prefix("fhdup")?
+        let base = dir.path().clone()
+        defer std.r#test.TempDir.close(move dir)?
+        let tree = fileharbor.Tree { nodes: [], serial: 1, errors: 0, skipped: 0 }
+        let root = add(mut tree, .None, base, true, 0)
+        // Files above 64 KiB with equal ends differ only in the middle.
+        for file in [("a", 100_000u64, 1u8), ("b", 100_000, 1), ("c", 100_000, 2), ("d", 300, 1), ("e", 300, 1), ("f", 300, 9), ("g", 301, 1), ("changed", 300, 1)] {
+            std.sys.Fs.write("$base/${file.0}", contents(file.1, file.2))?
+            let _ = scanned(mut tree, root, "$base/${file.0}")
+        }
+        tree.nodes[8].modified = .Some(5)
+        let flag = std.sync.Shared.new_atomic<u64>(7)
+        defer std.sync.Shared.release_atomic(move flag)
+        let .Some(found) = find_duplicates(base[0..3].clone(), candidates(tree, root), flag, 7) else { assert false; return }
+        assert found.groups.len() == 2
+        assert [copy.id for copy in found.groups[0].files] == [1, 2]
+        assert found.groups[0].copies == 2 && found.groups[0].size == 100_000
+        assert [copy.id for copy in found.groups[1].files] == [4, 5]
+        assert found.changed == 1 && found.files == 4 && found.skipped == 0
+        assert found.summary() == "2 duplicate groups · 4 files · 0 skipped · 1 changed since the scan"
+
+        flag.with { value => value.store(8, .Relaxed) }
+        assert find_duplicates(base[0..3].clone(), candidates(tree, root), flag, 7) is .None
+    }
+}
+
+test "one file under two names is not a copy of itself" {
+    provide { std.sys.Host, fileharbor.Win32, Windows } {
+        let dir = std.r#test.TempDir.with_prefix("fhdup")?
+        let base = dir.path().clone()
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write("$base/a", contents(500, 1))?
+        let tree = fileharbor.Tree { nodes: [], serial: 1, errors: 0, skipped: 0 }
+        let root = add(mut tree, .None, base, true, 0)
+        let _ = scanned(mut tree, root, "$base/a")
+        let _ = scanned(mut tree, root, "$base/a")
+        let flag = std.sync.Shared.new_atomic<u64>(7)
+        defer std.sync.Shared.release_atomic(move flag)
+        let .Some(found) = find_duplicates(base[0..3].clone(), candidates(tree, root), flag, 7) else { assert false; return }
+        assert found.groups.len() == 0
+    }
+}
+
+test "empty, packed and unreadable files are not candidates" {
+    let tree = fileharbor.Tree { nodes: [], serial: 1, errors: 0, skipped: 0 }
+    let root = add(mut tree, .None, "root", true, 0)
+    let _ = add(mut tree, .Some(root), "empty", false, 0)
+    let packed = add(mut tree, .Some(root), "packed", false, 5)
+    let link = add(mut tree, .Some(root), "link", false, 5)
+    let good = add(mut tree, .Some(root), "good", false, 5)
+    tree.nodes[packed].wof = true
+    tree.nodes[link].link = true
+    let found = candidates(tree, root)
+    assert [file.id for file in found.files] == [good]
+    assert found.packed == 1 && found.skipped == 1
+}

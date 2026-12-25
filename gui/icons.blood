@@ -1,0 +1,105 @@
+/// Icons drawn from coverage masks at the exact size the window needs.
+namespace fileharbor.gui
+
+pub const SIDE: u64 = 48
+
+@derive(Copy, Eq)
+pub enum Icon { Folder, OpenFolder, File, Drive, ChevronRight, ChevronDown, Dropdown, Gear, Rescan, Search, Stop, Warning, Close }
+
+/// The coverage of a mask, one byte per pixel.
+pub fn unpack(mask: str) -> Vec<u8> {
+    let pixels = Vec.with_capacity<u8>(SIDE * SIDE)
+    let at: u64 = 0
+    while at < mask.len() {
+        let first = mask.byte(at)
+        if first == 'Z' || first == 'F' {
+            let run: u64 = 0
+            at += 1
+            while mask.byte(at) != ';' {
+                run = run * 10 + (mask.byte(at) - '0').to_u64()
+                at += 1
+            }
+            at += 1
+            for _ in 0..run { pixels.push(if first == 'Z' { 0 } else { 255 }) }
+        } else {
+            pixels.push(digit(first) * 16 + digit(mask.byte(at + 1)))
+            at += 2
+        }
+    }
+    pixels
+}
+
+priv fn digit(byte: u8) -> u8 { if byte <= '9' { byte - '0' } else { byte - 'a' + 10 } }
+
+/// Scale a mask by averaging the source pixels under each result pixel.
+pub fn resample(mask: Vec<u8>, size: u64) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(size * size)
+    for y in 0..size {
+        let top = y * SIDE / size
+        let bottom = ((y + 1) * SIDE + size - 1) / size
+        for x in 0..size {
+            let left = x * SIDE / size
+            let right = ((x + 1) * SIDE + size - 1) / size
+            let total: u64 = 0
+            for row in top..bottom {
+                for column in left..right { total += mask[row * SIDE + column].to_u64() }
+            }
+            result.push((total / ((bottom - top) * (right - left))).to_u8())
+        }
+    }
+    result
+}
+
+/// The layers of an icon, from back to front.
+priv fn layers(icon: Icon, colors: Palette) -> Vec<(str, u32)> {
+    match icon {
+        .Folder => [(FOLDER_BACK, colors.folder_back), (FOLDER_FRONT, colors.folder_front)]
+        .OpenFolder => [(OPEN_FOLDER, colors.open_folder)]
+        .File => [(FILE_BODY, colors.file_body), (FILE_FOLD, colors.file_fold)]
+        .Drive => [(DRIVE_BODY, colors.drive_body), (DRIVE_EDGE, colors.drive_edge), (DRIVE_LED, colors.drive_led)]
+        .ChevronRight => [(CHEVRON_RIGHT, colors.chevron)]
+        .ChevronDown => [(CHEVRON_DOWN, colors.chevron)]
+        .Dropdown => [(DROPDOWN, colors.dropdown)]
+        .Gear => [(GEAR, colors.icon)]
+        .Rescan => [(RESCAN, colors.on_accent)]
+        .Search => [(SEARCH, colors.tab_text)]
+        .Stop => [(STOP, colors.stop_text)]
+        .Warning => [(WARNING, colors.banner_icon)]
+        .Close => [(CLOSE, colors.banner_close)]
+    }
+}
+
+/// An icon as straight-alpha RGBA pixels, `size` by `size`.
+pub fn picture(icon: Icon, size: u64, colors: Palette) -> Vec<u8> {
+    let red = Vec.filled<u32>(size * size, 0)
+    let green = Vec.filled<u32>(size * size, 0)
+    let blue = Vec.filled<u32>(size * size, 0)
+    let alpha = Vec.filled<u32>(size * size, 0)
+    for layer in layers(icon, colors) {
+        let (mask, color) = layer
+        let cover = resample(unpack(mask), size)
+        for at in 0..size * size {
+            // Premultiplied "over" with 0 to 255 per channel.
+            let a = cover[at].to_u32()
+            let keep = 255 - a
+            red[at] = ((color >> 16 & 0xff) * a + red[at] * keep + 127) / 255
+            green[at] = ((color >> 8 & 0xff) * a + green[at] * keep + 127) / 255
+            blue[at] = ((color & 0xff) * a + blue[at] * keep + 127) / 255
+            alpha[at] = (255 * a + alpha[at] * keep + 127) / 255
+        }
+    }
+    let pixels = Vec.with_capacity<u8>(4 * size * size)
+    for at in 0..size * size {
+        let a = std.num.max(alpha[at], 1)
+        for channel in [red[at], green[at], blue[at]] { pixels.push(std.num.min((channel * 255 + a / 2) / a, 255).to_u8()) }
+        pixels.push(alpha[at].to_u8())
+    }
+    pixels
+}
+
+/// The size of each icon in the design, in points.
+pub const USES: [(Icon, u64); 16] = [
+    (.Folder, 19), (.Folder, 16), (.OpenFolder, 16), (.File, 19), (.File, 16), (.Drive, 22), (.Drive, 19),
+    (.ChevronRight, 10), (.ChevronDown, 10), (.Dropdown, 10), (.Gear, 14), (.Rescan, 14), (.Search, 13),
+    (.Stop, 12), (.Warning, 16), (.Close, 12),
+]

@@ -1,0 +1,43 @@
+namespace fileharbor.gui
+
+test "sizes follow the design" {
+    assert size(0) == "0 B"
+    assert size(237) == "237 B"
+    assert size(1023) == "1023 B"
+    assert size(919_552) == "898.0 KB"
+    assert size(326_000_000_000) == "303.6 GB"
+    assert size(1 << 40) == "1.0 TB"
+    assert short_size(1_869_169_767_219) == "1.70 TB"
+    assert short_size(17_072_495_820) == "15.9 GB"
+    assert short_size(849_346_560) == "810 MB"
+    assert short_size(10_736_000_000) == "10.0 GB"
+    assert short_size(512) == "512 B"
+}
+
+test "unknown and partial sizes stay distinct" {
+    assert bytes(.None, false) == "—"
+    assert bytes(.Some(0), false) == "0 B"
+    assert bytes(.Some(1023), true) == "≥1023 B"
+    assert bytes(.Some(1536), false) == "1.5 KB"
+}
+
+test "counts, percents, clocks and dates" {
+    assert count(0) == "0"
+    assert count(70_049) == "70,049"
+    assert count(1_196_887) == "1,196,887"
+    assert counted(1_204_511, true) == "≥1,204,511"
+    assert percent(0.542) == "54.2 %"
+    assert percent(1.0) == "100.0 %"
+    assert percent(0.0) == "0.0 %"
+    assert clock(4) == "00:04"
+    assert clock(3_725) == "1:02:05"
+    assert seconds(6_812_000_000) == "6.8 s"
+    assert date(1, 2, 2026) == "01.02.2026"
+}
+
+test "breadcrumb splits drive paths only" {
+    assert breadcrumb(r"D:\steam\common") == [r"D:\", "steam", "common"]
+    assert breadcrumb(r"D:\") == [r"D:\"]
+    assert breadcrumb("C:/Users/") == ["C:/", "Users"]
+    assert breadcrumb(r"\\server\share") == [r"\\server\share"]
+}

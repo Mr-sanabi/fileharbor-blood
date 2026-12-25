@@ -1,0 +1,151 @@
+/// Damaged input has to be refused with an error. A trap would end the scan, and fails these tests.
+namespace fileharbor
+
+/// A record with an attribute list of two entries and an unnamed resident DATA attribute.
+priv fn listed_record() -> Vec<u8> {
+    let data = Vec.zeroed_u8(1024)
+    put(mut data, 0, b"FILE")
+    data.put_u16_le(16, 1)
+    data.put_u16_le(18, 1)
+    data.put_u16_le(20, 56)
+    data.put_u16_le(22, 1)
+    data.put_u32_le(24, 56 + 88 + 32 + 8)
+    data.put_u32_le(28, 1024)
+    data.put_u32_le(56, 0x20)
+    data.put_u32_le(60, 88)
+    data.put_u32_le(72, 64)
+    data.put_u16_le(76, 24)
+    for entry in 0u64..2 {
+        let at = 80 + 32 * entry
+        data.put_u32_le(at, 0x80)
+        data.put_u16_le(at + 4, 32)
+        data[at + 7] = 26
+        data.put_u64_le(at + 16, (1 << 48) | (40 - entry))
+    }
+    let resident_data: u64 = 56 + 88
+    data.put_u32_le(resident_data, 0x80)
+    data.put_u32_le(resident_data + 4, 32)
+    data.put_u32_le(resident_data + 16, 5)
+    data.put_u16_le(resident_data + 20, 24)
+    data.put_u32_le(resident_data + 32, std.u32.MAX)
+    data
+}
+
+priv fn samples() -> Vec<Vec<u8>> {
+    [
+        protected_record(),
+        listed_record(),
+        data_record(0, 0, [4096, 100, 100, 0], [0x11, 1, 10, 0]),
+        data_record(DATA_SPARSE, 1, [8192, 8000, 100, 4096], [0x11, 2, 10, 0]),
+    ]
+}
+
+/// Decode in every mode and count the refusals.
+priv fn refusals(source: Vec<u8>) -> u64 {
+    let count: u64 = 0
+    for protected in [false, true] {
+        for mft_header in [false, true] {
+            if refusal(source, RecordForm { protected, mft_header }) != "" { count += 1 }
+        }
+    }
+    count
+}
+
+test "the damage samples are valid before they are damaged" {
+    assert refusal(protected_record(), PROTECTED) == ""
+    let listed = listed_record()
+    let record = decode(mut listed.view_of_mut(), PLAIN)?
+    let expected: Vec<u64> = [(1 << 48) | 39, (1 << 48) | 40]
+    assert record.has_list && record.extensions == .Some(expected)
+    assert record.logical == .Some(5) && record.resident
+    assert refusal(data_record(0, 0, [4096, 100, 100, 0], [0x11, 1, 10, 0]), HEADER) == ""
+}
+
+test "a record cut at any length is refused" {
+    for source in samples() {
+        for length in 0..source.len() {
+            assert refusals(source.slice(0, length)) == 4
+        }
+    }
+}
+
+test "a record whose used size ends early is refused" {
+    for source in samples() {
+        let used = u32_at(source, 24).to_u64()
+        // The terminator takes the first four of the last eight used bytes.
+        for shorter in 0..used - 4 {
+            let data = source.clone()
+            data.put_u32_le(24, shorter.to_u32())
+            assert refusals(data) == 4
+        }
+    }
+}
+
+test "any single damaged byte is decoded or refused without a trap" {
+    let refused: u64 = 0
+    let decoded: u64 = 0
+    let values: Vec<u8> = [0, 1, 2, 7, 8, 24, 63, 127, 128, 254, 255]
+    for source in samples() {
+        let used = u32_at(source, 24).to_u64()
+        for offset in 0..used {
+            for value in values {
+                let data = source.clone()
+                data[offset] = value
+                let count = refusals(data)
+                refused += count
+                decoded += 4 - count
+            }
+        }
+    }
+    assert refused > 0 && decoded > 0
+}
+
+test "random damage is decoded or refused without a trap" (seed: u64) {
+    let state = seed * 0x9e37_79b9 + 1
+    let outcomes: u64 = 0
+    for source in samples() {
+        let used = u32_at(source, 24).to_u64()
+        for _ in 0u64..2_000 {
+            let data = source.clone()
+            for _ in 0u64..6 {
+                state ^= state << 13
+                state ^= state >> 7
+                state ^= state << 17
+                data[(state >> 8) % used] = state.to_u8()
+            }
+            outcomes += refusals(data) + 1
+        }
+    }
+    assert outcomes >= 8_000
+}
+
+test "damaged names, attribute lists and runs are refused" {
+    let long_name = protected_record()
+    long_name[56 + 24 + 64] = 255
+    assert refusal(long_name, PROTECTED).contains("FILE_NAME name")
+    let unknown_namespace = protected_record()
+    unknown_namespace[56 + 24 + 65] = 4
+    assert refusal(unknown_namespace, PROTECTED).contains("namespace")
+    let long_value = protected_record()
+    long_value.put_u32_le(56 + 16, std.u32.MAX)
+    assert refusal(long_value, PROTECTED).contains("resident attribute bounds")
+
+    let endless_entry = listed_record()
+    endless_entry.put_u16_le(84, 0)
+    assert refusal(endless_entry, PLAIN).contains("attribute list entry")
+    let long_entry = listed_record()
+    long_entry.put_u16_le(116, 40)
+    assert refusal(long_entry, PLAIN).contains("attribute list entry")
+    let unsequenced = listed_record()
+    unsequenced.put_u64_le(96, 40)
+    assert refusal(unsequenced, PLAIN).contains("list sequence")
+
+    assert runs_of([], 1).is_none()
+    assert runs_of([0x11], 1).is_none()
+    assert runs_of([0x11, 1], 1).is_none()
+    assert runs_of([0x11, 1, 10], 1).is_none()
+    assert runs_of([0xff, 1, 10, 0], 1).is_none()
+    assert runs_of([0x11, 1, 246, 0], 1).is_none()
+    assert runs_of([0x18, 255, 255, 255, 255, 255, 255, 255, 255, 1, 0], 1).is_none()
+    assert runs_of([0x81, 1, 255, 255, 255, 255, 255, 255, 255, 127, 0x11, 1, 1, 0], 2).is_none()
+}

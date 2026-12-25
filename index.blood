@@ -1,0 +1,357 @@
+/// The records of one scan, keyed by file reference, and the names that place them in folders.
+namespace fileharbor
+
+pub const RESERVED: u64 = 24
+pub const ROOT_RECORD: u64 = 5
+pub const REPARSE: u32 = 0x400
+/// Bit 0x40000 identifies extended attributes on disk.
+pub const BLOCKED: u32 = REPARSE | 0x1000 | 0x400000
+pub const WOF: u32 = 0x8000_0017
+/// Every sync provider uses one of the 16 cloud tags, 0x9000001A to 0x9000F01A.
+priv const CLOUD: u32 = 0x9000_001a
+/// The memory estimate of the Rust scanner, kept so both versions accept the same volumes.
+pub const BYTES_PER_RECORD: u64 = 512
+/// Scans of this size are allowed even when little memory is free.
+pub const MIN_RECORD_LIMIT: u64 = 2_000_000
+
+/// Leave a quarter of the free memory to other programs.
+pub fn record_limit(available: Option<u64>) -> u64 {
+    std.num.max((available ?? 0) / 4 * 3 / BYTES_PER_RECORD, MIN_RECORD_LIMIT)
+}
+
+pub fn is_cloud(tag: u32) -> bool { tag & ~0xf000u32 == CLOUD }
+
+pub fn valid_component(name: [u16]) -> bool {
+    if name.len() == 0 { return false }
+    if name[0] == '.' && (name.len() == 1 || name.len() == 2 && name[1] == '.') { return false }
+    for unit in name {
+        if unit == 0 || unit == '/' || unit == ':' || unit == '\\' { return false }
+    }
+    true
+}
+
+pub struct ChildEntry {
+    name: Vec<u16>
+    reference: u64
+    previous_with_hash: Option<u64>
+}
+
+/// The children of one folder. Names with one hash are chained through their entries.
+@derive(Default)
+pub struct Siblings {
+    by_hash: Map<u64, u64>
+    entries: Vec<ChildEntry>
+    conflicts: Map<u64, Vec<u64>>
+}
+
+pub fn Siblings.find(siblings: Siblings, hash: u64, name: [u16]) -> Option<u64> {
+    let next = siblings.by_hash.get_cloned(hash)
+    while next is .Some(index) {
+        if siblings.entries[index].name.view_of() == name { return .Some(index) }
+        next = siblings.entries[index].previous_with_hash
+    }
+    .None
+}
+
+pub fn Siblings.insert(mut siblings: Siblings, hash: u64, move name: Vec<u16>, reference: u64) {
+    if siblings.find(hash, name) is .Some(index) {
+        if siblings.entries[index].reference == reference { return }
+        let known = if siblings.conflicts.get_view(index) is .Some(others) { others.contains(reference) } else { false }
+        if !known { siblings.conflicts.push_entry(index, reference) }
+        return
+    }
+    let previous_with_hash = siblings.by_hash.replace(hash, siblings.entries.len())
+    siblings.entries.push(ChildEntry { name: move name, reference, previous_with_hash })
+}
+
+priv const DIRECTORY: u8 = 1
+priv const RESIDENT: u8 = 2
+priv const HAS_LIST: u8 = 4
+priv const LOGICAL: u8 = 8
+priv const ALLOCATED: u8 = 16
+priv const MODIFIED: u8 = 32
+priv const ATTRIBUTES: u8 = 64
+priv const REPARSE_TAG: u8 = 128
+
+/// The part of a record the tree needs. Presence bits keep it at 40 bytes, as in the Rust scanner.
+@derive(Copy, Eq, Show)
+pub struct IndexedRecord {
+    logical_value: u64
+    allocated_value: u64
+    modified_value: i64
+    attributes_value: u32
+    reparse_value: u32
+    links: u16
+    data_flags: u16
+    flags: u8
+}
+
+priv fn bit(present: bool, flag: u8) -> u8 { if present { flag } else { 0 } }
+
+pub fn IndexedRecord.from_record(record: Record) -> IndexedRecord {
+    IndexedRecord {
+        logical_value: record.logical ?? 0
+        allocated_value: record.allocated ?? 0
+        modified_value: record.modified ?? 0
+        attributes_value: record.attributes ?? 0
+        reparse_value: record.reparse_tag ?? 0
+        links: file_link_count(record)
+        data_flags: record.data_flags
+        flags: bit(record.directory, DIRECTORY)
+            | bit(record.resident, RESIDENT)
+            | bit(record.has_list, HAS_LIST)
+            | bit(record.logical.is_some(), LOGICAL)
+            | bit(record.allocated.is_some(), ALLOCATED)
+            | bit(record.modified.is_some(), MODIFIED)
+            | bit(record.attributes.is_some(), ATTRIBUTES)
+            | bit(record.reparse_tag.is_some(), REPARSE_TAG)
+    }
+}
+
+pub fn IndexedRecord.directory(record: IndexedRecord) -> bool { record.flags & DIRECTORY != 0 }
+
+pub fn IndexedRecord.resident(record: IndexedRecord) -> bool { record.flags & RESIDENT != 0 }
+
+pub fn IndexedRecord.has_list(record: IndexedRecord) -> bool { record.flags & HAS_LIST != 0 }
+
+pub fn IndexedRecord.logical(record: IndexedRecord) -> Option<u64> {
+    if record.flags & LOGICAL != 0 { .Some(record.logical_value) } else { .None }
+}
+
+pub fn IndexedRecord.allocated(record: IndexedRecord) -> Option<u64> {
+    if record.flags & ALLOCATED != 0 { .Some(record.allocated_value) } else { .None }
+}
+
+pub fn IndexedRecord.modified(record: IndexedRecord) -> Option<i64> {
+    if record.flags & MODIFIED != 0 { .Some(record.modified_value) } else { .None }
+}
+
+pub fn IndexedRecord.attributes(record: IndexedRecord) -> Option<u32> {
+    if record.flags & ATTRIBUTES != 0 { .Some(record.attributes_value) } else { .None }
+}
+
+pub fn IndexedRecord.reparse_tag(record: IndexedRecord) -> Option<u32> {
+    if record.flags & REPARSE_TAG != 0 { .Some(record.reparse_value) } else { .None }
+}
+
+pub fn IndexedRecord.merge_reparse(mut record: IndexedRecord, tag: u32) {
+    record.reparse_value = merge_reparse(record.reparse_tag(), tag) ?? 0
+    record.flags |= REPARSE_TAG
+}
+
+/// A file with an attribute list keeps the sizes in only one of its records.
+pub fn IndexedRecord.merge_sizes(mut base: IndexedRecord, extension: Record) {
+    let .Some(logical) = extension.logical else { return }
+    if base.flags & LOGICAL != 0 {
+        // The records disagree, so Windows has to supply the sizes.
+        base.flags &= ~(RESIDENT | LOGICAL | ALLOCATED)
+        return
+    }
+    base.logical_value = logical
+    base.allocated_value = extension.allocated ?? 0
+    base.data_flags = extension.data_flags
+    base.flags |= bit(extension.resident, RESIDENT) | LOGICAL | bit(extension.allocated.is_some(), ALLOCATED)
+}
+
+/// A short DOS name is a second name of the same link.
+priv fn file_link_count(record: Record) -> u16 {
+    let links = record.links
+    if links > 1 && !record.has_list && links == record.names.len() {
+        for name in record.names {
+            if name.namespace_id == 2 { links -= 1 }
+        }
+    }
+    links
+}
+
+pub fn traversable(record: IndexedRecord) -> bool {
+    if !record.directory() { return false }
+    if record.reparse_tag() is .Some(tag) { return is_cloud(tag) }
+    if record.attributes() is .Some(flags) { flags & BLOCKED == 0 } else { false }
+}
+
+priv fn resident_allocation(record: IndexedRecord, logical: u64) -> Option<u64> {
+    if record.allocated().is_some() { return record.allocated() }
+    if record.resident() { .Some((logical + 7) & ~7u64) } else { .None }
+}
+
+/// The size on disk covers only the part of a cloud file that is stored locally.
+pub fn cloud_metrics(record: IndexedRecord) -> Option<Metrics> {
+    let logical = record.logical()?
+    let allocated = resident_allocation(record, logical)?
+    .Some(Metrics { logical, allocated, modified: record.modified() })
+}
+
+/// The sizes of an ordinary file, or `.None` when only Windows can supply them.
+pub fn parsed_metrics(record: IndexedRecord) -> Option<Metrics> {
+    let attributes = record.attributes()?
+    let logical = record.logical()?
+    let expected: u16 = 0
+    if attributes & 0x800 != 0 { expected |= DATA_COMPRESSED }
+    if attributes & 0x200 != 0 { expected |= DATA_SPARSE }
+    let allocated = if expected == 0 && record.data_flags == 0 {
+        resident_allocation(record, logical)?
+    } else if record.resident() && expected == DATA_COMPRESSED && expected == record.data_flags {
+        logical
+    } else {
+        return .None
+    }
+    .Some(Metrics { logical, allocated, modified: record.modified() })
+}
+
+@derive(Default)
+pub struct Index {
+    root: u64
+    records: Map<u64, IndexedRecord>
+    attribute_lists: Map<u64, Vec<u64>>
+    extensions: Map<u64, Record>
+    children: Map<u64, Siblings>
+    /// Records or names whose place in the tree is unknown.
+    lost: u64
+}
+
+pub fn Index.accept(mut index: Index, ordinal: u64, move record: Option<Record>, limit: u64) fails { ScanError } {
+    let .Some(found) = move record else {
+        index.lose_record(ordinal)
+        return
+    }
+    // Fail with a message before an allocation failure can end the process.
+    if index.records.len() + index.extensions.len() >= limit {
+        fail ScanError { message: "Not enough free memory to scan this volume. It has more than $limit used MFT records. Close other programs and scan again." }
+    }
+    index.insert(ordinal, move found)
+}
+
+pub fn Index.lose_record(mut index: Index, reference: u64) {
+    // Reserved records never appear in the tree. A missing root still fails the scan.
+    if reference & INDEX_MASK >= RESERVED { index.lost += 1 }
+}
+
+pub fn Index.insert(mut index: Index, ordinal: u64, move record: Record) {
+    let reference = (record.sequence.to_u64() << 48) | ordinal
+    if record.base != 0 {
+        index.extensions.insert(reference, move record)
+        return
+    }
+    if ordinal == ROOT_RECORD && record.directory { index.root = reference }
+    let indexed = IndexedRecord.from_record(record)
+    let Record { names, extensions, .. } = move record
+    match move extensions {
+        .Some(targets) => index.attribute_lists.insert(reference, move targets)
+        .None => {}
+    }
+    if ordinal >= RESERVED { index.lost += register_names(mut index.children, reference, move names) }
+    index.records.insert(reference, indexed)
+}
+
+/// Register the long names and return how many could not be placed in the tree.
+pub fn register_names(mut children: Map<u64, Siblings>, reference: u64, move names: Vec<Name>) -> u64 {
+    let invalid: u64 = 0
+    for name in move names {
+        if name.namespace_id == 2 { continue }
+        if !valid_component(name.text) {
+            invalid += 1
+            continue
+        }
+        let hash = name_hash(name.text)
+        let Name { parent, text, .. } = move name
+        let at = children.ensure_default(parent)
+        let families = children.values_view_mut()
+        families[at].insert(hash, move text, reference)
+    }
+    invalid
+}
+
+pub fn name_hash(name: [u16]) -> u64 {
+    std.Hash.hash(name)
+}
+
+/// Join every extension record to its base record.
+pub fn Index.resolve_extensions(mut index: Index) fails { ScanError } {
+    if index.root == 0 { fail ScanError { message: "MFT volume root is missing" } }
+    let resolved = std.mem.take(mut index.extensions)
+    // The volume stays live while it is read, so a record and its extensions can disagree.
+    // Skip the mismatch and report that a name may be missing from the tree.
+    let owners = Map.new<u64, u64>()
+    for entry in move resolved.into_entries() {
+        let (reference, record) = move entry
+        let base = record.base
+        owners.insert(reference, base)
+        let in_tree = base & INDEX_MASK >= RESERVED
+        let listed = if index.attribute_lists.get_view(base) is .Some(targets) { targets.contains(reference) } else { true }
+        let known = if index.records.get_view(base) is .Some(found) { found.has_list() } else { false }
+        if !known || !listed {
+            if in_tree { index.lost += 1 }
+            continue
+        }
+        index.records.modify(base) { mut found =>
+            if record.reparse_tag is .Some(tag) { found.merge_reparse(tag) }
+            found.merge_sizes(record)
+        }
+        if in_tree {
+            let Record { names, .. } = move record
+            index.lost += register_names(mut index.children, base, move names)
+        }
+    }
+    let lost: u64 = 0
+    index.attribute_lists.for_each { reference, targets =>
+        for target in targets {
+            if target != reference && owners.get_cloned(target) != .Some(reference) && reference & INDEX_MASK >= RESERVED {
+                lost += 1
+            }
+        }
+    }
+    index.lost += lost
+    index.attribute_lists = Map.new()
+}
+
+/// Follow `components` from the volume root. Returns the folder and its path as NTFS spells it.
+pub fn Index.resolve_root(index: Index, components: Vec<Vec<u16>>) -> (u64, Vec<u16>) needs { Win32 } fails { ScanError } {
+    let selected = index.root
+    let expected_path: Vec<u16> = ['\\']
+    for component in components {
+        let .Some(siblings) = index.children.get_view(selected) else {
+            fail ScanError { message: "Selected directory is absent in MFT" }
+        }
+        let at = siblings.locate(component)?
+        if siblings.conflicts.contains(at) {
+            fail ScanError { message: "Selected directory has conflicting MFT references" }
+        }
+        selected = siblings.entries[at].reference
+        if !index.is_traversable(selected) {
+            fail ScanError { message: "Selected path includes an unverified directory or reparse point" }
+        }
+        push_component(mut expected_path, siblings.entries[at].name)
+    }
+    if !index.is_traversable(selected) { fail ScanError { message: "MFT scan root is not a traversable directory" } }
+    (selected, expected_path)
+}
+
+pub fn Index.is_traversable(index: Index, reference: u64) -> bool {
+    if index.records.get_view(reference) is .Some(record) { traversable(record) } else { false }
+}
+
+/// An exact name wins. Otherwise one name may match without regard to case.
+pub fn Siblings.locate(siblings: Siblings, name: [u16]) -> u64 needs { Win32 } fails { ScanError } {
+    if siblings.find(name_hash(name), name) is .Some(exact) { return exact }
+    let found = Option<u64>.None
+    for at in 0..siblings.entries.len() {
+        if !case_equal(siblings.entries[at].name, name) { continue }
+        if found.is_some() { fail ScanError { message: "Selected directory is ambiguous in MFT" } }
+        found = .Some(at)
+    }
+    let .Some(at) = found else { fail ScanError { message: "Selected directory is absent in MFT" } }
+    at
+}
+
+/// Append `name` to a path with one separator between them.
+pub fn push_component(mut path: Vec<u16>, name: [u16]) {
+    if path.len() > 0 && path[path.len() - 1] != '\\' { path.push('\\') }
+    for unit in name { path.push(unit) }
+}
+
+/// Drop the name lookup tables once the scan root is known.
+pub fn Index.release_hashes(mut index: Index) {
+    let families = index.children.values_view_mut()
+    for siblings in mut families { siblings.by_hash = Map.new() }
+}

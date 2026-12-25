@@ -1,0 +1,78 @@
+/// One whole scan: open the volume, read every record, build the tree and add up its sizes.
+namespace fileharbor
+
+/// Nanoseconds spent in each stage. Nothing is timed unless `enabled` is set.
+@derive(Copy)
+pub struct Stages {
+    enabled: bool = false
+    mft_read: u64 = 0
+    parse: u64 = 0
+    tree: u64 = 0
+    aggregation: u64 = 0
+}
+
+/// A folder on a local drive, with its path normalized and split.
+pub struct LocalPath {
+    drive: u8
+    path: Vec<u16>
+    components: Vec<Vec<u16>>
+}
+
+pub fn LocalPath.parse(text: str) -> LocalPath fails { ScanError } {
+    let units = std.utf16.utf8_to_utf16(text)
+    let letter: u16 = if units.len() > 0 { units[0] & ~0x20u16 } else { 0 }
+    if units.len() < 3 || letter < 'A' || letter > 'Z' || units[1] != ':' || !is_separator(units[2]) {
+        fail ScanError { message: "MFT requires an absolute local-drive path" }
+    }
+    let drive = letter.to_u8()
+    let components: Vec<Vec<u16>> = []
+    let start: u64 = 3
+    for at in 3..units.len() + 1 {
+        if at < units.len() && !is_separator(units[at]) { continue }
+        let name = units.view_of()[start..at]
+        start = at + 1
+        if name.len() == 0 || name.len() == 1 && name[0] == '.' { continue }
+        if name.len() == 2 && name[0] == '.' && name[1] == '.' {
+            let _ = components.try_pop()
+            continue
+        }
+        if !valid_component(name) { fail ScanError { message: "Invalid component in NTFS path" } }
+        components.push(name.to_vec())
+    }
+    let path: Vec<u16> = [drive.to_u16(), ':', '\\']
+    for name in components { push_component(mut path, name) }
+    LocalPath { drive, path, components }
+}
+
+priv fn is_separator(unit: u16) -> bool { unit == '\\' || unit == '/' }
+
+pub fn scan(root: LocalPath, mut stages: Stages) -> Tree needs { Win32 } fails { ScanError } {
+    let clock = ReadClock { enabled: stages.enabled }
+    let begun = clock.start()
+    let volume = open_volume(root.drive)?
+    defer Handle.close(move volume)
+    let g = geometry(volume)?
+    clock.stop(begun)
+
+    let index: Index = std.Default.default()
+    let complete = read_records(volume, g, mut clock, mut index, record_limit(available_memory()))?
+    if !complete { index.lost += 1 }
+    index.resolve_extensions()?
+    let (selected, expected) = index.resolve_root(root.components)?
+    if !root.components.is_empty() { verify_scan_root(root.path, expected, g.serial, selected)? }
+    index.release_hashes()
+
+    // Reading interleaves with decoding and indexing. Subtract the timed read spans.
+    let tree_begun = clock.start()
+    stages.mft_read = clock.spent
+    stages.parse = tree_begun - begun - clock.spent
+    let name = if root.components.is_empty() { root.path.clone() } else { root.components[root.components.len() - 1].clone() }
+    let (tree, state) = Index.tree(move index, root.path, move name, selected, g.serial, volume)?
+    let aggregation_begun = clock.start()
+    stages.tree = aggregation_begun - tree_begun
+    state.deduplicate(root.path, mut tree)?
+    state.aggregate(mut tree)?
+    if !root.components.is_empty() { verify_scan_root(root.path, expected, g.serial, selected)? }
+    stages.aggregation = clock.start() - aggregation_begun
+    tree
+}

@@ -1,0 +1,350 @@
+/// The folder tree of one scan and the totals of every folder in it.
+namespace fileharbor
+
+pub struct Tree {
+    nodes: Vec<Node>
+    serial: u64
+    errors: u64
+    skipped: u64
+}
+
+pub struct Node {
+    name: Vec<u16>
+    parent: Option<u64>
+    children: Vec<u64>
+    directory: bool
+    logical: Option<u64>
+    allocated: Option<u64>
+    partial: bool
+    allocated_partial: bool
+    files: u64
+    folders: u64
+    hardlink_alias: bool
+    link: bool
+    skipped: bool
+    wof: bool
+    modified: Option<i64>
+    reference: u64
+}
+
+pub fn Node.new(move name: Vec<u16>, parent: Option<u64>, directory: bool, logical: Option<u64>, allocated: Option<u64>) -> Node {
+    Node {
+        name: move name
+        parent
+        children: []
+        directory
+        logical
+        allocated
+        partial: logical.is_none()
+        allocated_partial: allocated.is_none()
+        files: if directory { 0 } else { 1 }
+        folders: 0
+        hardlink_alias: false
+        link: false
+        skipped: false
+        wof: false
+        modified: .None
+        reference: 0
+    }
+}
+
+pub struct Entry {
+    node: Node
+    hardlink: bool
+    skipped: bool
+    error: bool
+}
+
+/// What the totals still need once the nodes exist.
+@derive(Default)
+pub struct BuildState {
+    /// A branch can retain an allocation total when at least one file was measured.
+    measured: Vec<bool>
+    missing: Vec<bool>
+    incomplete: Vec<bool>
+    hardlinks: Map<u64, Vec<u64>>
+    metric_cache: Map<u64, Metrics>
+}
+
+pub fn BuildState.add(mut state: BuildState, mut tree: Tree, move node: Node, incomplete: bool) {
+    let id = tree.nodes.len()
+    if node.parent is .Some(parent) { tree.nodes[parent].children.push(id) }
+    state.measured.push(!node.directory && node.allocated.is_some())
+    state.missing.push(node.allocated.is_none())
+    state.incomplete.push(incomplete)
+    tree.nodes.push(move node)
+}
+
+pub fn BuildState.failed(mut state: BuildState, mut tree: Tree, id: u64) {
+    tree.errors += 1
+    tree.nodes[id].partial = true
+    state.missing[id] = true
+    state.incomplete[id] = true
+}
+
+/// Turn one record into a node, asking Windows only for sizes the record cannot supply.
+pub fn BuildState.entry(
+    mut state: BuildState,
+    volume: Handle,
+    record: IndexedRecord,
+    reference: u64,
+    move name: Vec<u16>,
+    parent: u64,
+) -> Entry needs { Win32 } {
+    let flags = record.attributes() ?? 0
+    let directory = record.directory()
+    let link = record.reparse_tag().is_some() || flags & REPARSE != 0
+    // A cloud entry is an ordinary one that can have no local data yet.
+    let cloud = if record.reparse_tag() is .Some(tag) { is_cloud(tag) } else { false }
+    let blocked = !cloud && (link || flags & BLOCKED != 0)
+    let wof_file = !directory && record.reparse_tag() == .Some(WOF)
+    let wof = wof_file && flags & (BLOCKED & ~REPARSE) == 0
+    let hardlink = false
+    let error = false
+    let skipped = false
+    let modified = record.modified()
+    let logical = record.logical()
+    let allocated = Option<u64>.None
+    if directory {
+        error = record.attributes().is_none() && !blocked
+        skipped = error || blocked
+        logical = .Some(0)
+        if !skipped { allocated = .Some(0) }
+    } else if blocked && !wof {
+        skipped = true
+    } else {
+        hardlink = record.links > 1
+        try {
+            let found = if cloud {
+                if cloud_metrics(record) is .Some(local) { local } else { metrics(volume, reference, true)? }
+            } else if wof {
+                metrics(volume, reference, false)?
+            } else {
+                state.metrics(volume, record, reference, hardlink)?
+            }
+            logical = .Some(found.logical)
+            allocated = .Some(found.allocated)
+            modified = found.modified
+        } catch {
+            ScanError { .. } => {
+                error = true
+                if wof {
+                    skipped = true
+                    hardlink = false
+                    logical = .None
+                }
+            }
+        }
+    }
+    let node = Node.new(move name, .Some(parent), directory, logical, allocated)
+    node.reference = reference
+    // A successfully measured WOF file has the same link flag as an ordinary entry.
+    // A content search must not read a cloud file that would have to be downloaded.
+    node.link = if cloud { !directory && flags & (BLOCKED & ~REPARSE) != 0 } else { link && (!wof || skipped) }
+    node.skipped = skipped
+    node.wof = wof_file
+    node.modified = modified
+    node.partial = node.partial || error || skipped
+    node.allocated_partial = node.allocated_partial || error || skipped
+    Entry { node, hardlink, skipped, error }
+}
+
+/// The sizes of an ordinary file. Every link of one file asks Windows once.
+pub fn BuildState.metrics(
+    mut state: BuildState,
+    volume: Handle,
+    record: IndexedRecord,
+    reference: u64,
+    hardlink: bool,
+) -> Metrics needs { Win32 } fails { ScanError } {
+    if parsed_metrics(record) is .Some(parsed) { return parsed }
+    if hardlink && state.metric_cache.get_cloned(reference) is .Some(known) { return known }
+    let found = metrics(volume, reference, false)?
+    if record.modified().is_some() { found.modified = record.modified() }
+    if hardlink { state.metric_cache.insert(reference, found) }
+    found
+}
+
+/// Build the nodes under `selected`. The index gives up its names on the way.
+pub fn Index.tree(
+    move index: Index,
+    path: [u16],
+    move root_name: Vec<u16>,
+    selected: u64,
+    serial: u64,
+    volume: Handle,
+) -> (Tree, BuildState) needs { Win32 } fails { ScanError } {
+    let Index { root: volume_root, records, children, lost, .. } = move index
+    let tree = Tree { nodes: [], serial, errors: 0, skipped: 0 }
+    let detached = Set.new<u64>()
+    let estimate: u64 = 1
+    children.for_each { parent, siblings =>
+        estimate += siblings.entries.len()
+        let is_folder = if records.get_view(parent) is .Some(record) { record.directory() } else { false }
+        if !is_folder { let _ = detached.insert(parent & INDEX_MASK) }
+    }
+    // Avoid copying the large node array as a whole-volume tree grows.
+    if selected == volume_root { tree.nodes.reserve(estimate) }
+    let state: BuildState = std.Default.default()
+    let root = Node.new(move root_name, .None, true, .Some(0), .Some(0))
+    root.reference = selected
+    if records.get_view(selected) is .Some(record) { root.modified = record.modified() }
+    state.add(mut tree, move root, false)
+    let pending: Vec<(u64, u64)> = [(0, selected)]
+    let seen = Set.new<u64>()
+    let _ = seen.insert(selected)
+    while pending.try_pop() is .Some(next) {
+        let (id, parent) = next
+        if parent == volume_root && !detached.is_empty() || selected != volume_root && detached.contains(parent & INDEX_MASK) {
+            state.failed(mut tree, id)
+        }
+        let .Some(siblings) = children.remove(parent) else { continue }
+        let Siblings { entries, conflicts, .. } = move siblings
+        let position: u64 = 0
+        for child in move entries {
+            let ChildEntry { name, reference: first, .. } = move child
+            let at = position
+            position += 1
+            let reference = if conflicts.get_view(at) is .Some(others) {
+                let candidate = node_path(path, tree.nodes, id)
+                push_component(mut candidate, name)
+                let found = try { path_reference(candidate, serial)? } catch { ScanError { .. } => 0 }
+                if found == 0 || found != first && !others.contains(found) {
+                    state.failed(mut tree, id)
+                    continue
+                }
+                found
+            } else {
+                first
+            }
+            let .Some(record) = records.get_cloned(reference) else {
+                fail ScanError { message: "A name points to an MFT record that was not read" }
+            }
+            let Entry { node, hardlink, skipped, error } = state.entry(volume, record, reference, move name, id)
+            let child_id = tree.nodes.len()
+            if node.directory && !skipped {
+                if !seen.insert(reference) {
+                    state.failed(mut tree, id)
+                    continue
+                }
+                pending.push((child_id, reference))
+            }
+            if error { tree.errors += 1 }
+            if skipped { tree.skipped += 1 }
+            if hardlink { state.hardlinks.push_entry(reference, child_id) }
+            state.add(mut tree, move node, error || skipped)
+        }
+    }
+    if lost != 0 {
+        state.failed(mut tree, 0)
+        tree.errors += lost - 1
+    }
+    (tree, state)
+}
+
+/// Where one link sorts among the links of its file.
+struct LinkOrder {
+    lower: Vec<u32>
+    exact: Vec<u32>
+    id: u64
+}
+
+/// Give the allocation of each file to one of its links, the first by invariant lowercase path.
+pub fn BuildState.deduplicate(mut state: BuildState, path: [u16], mut tree: Tree) needs { Win32 } fails { ScanError } {
+    for group in state.hardlinks.values_view() {
+        if group.len() < 2 { continue }
+        let ordered = Vec.with_capacity<LinkOrder>(group.len())
+        for id in group {
+            let exact = node_path(path, tree.nodes, id)
+            let lower = invariant_lowercase(exact)?
+            ordered.push(LinkOrder { lower: code_points(lower), exact: code_points(exact), id })
+        }
+        ordered.sort_unstable_by { a, b =>
+            match a.lower.cmp(b.lower) {
+                .Equal => match a.exact.cmp(b.exact) {
+                    .Equal => a.id.cmp(b.id)
+                    order => order
+                }
+                order => order
+            }
+        }
+        let allocation = Option<u64>.None
+        for link in ordered {
+            if allocation.is_none() { allocation = tree.nodes[link.id].allocated }
+        }
+        for at in 1..ordered.len() {
+            let id = ordered[at].id
+            tree.nodes[id].hardlink_alias = true
+            tree.nodes[id].allocated = if allocation.is_some() { Option<u64>.Some(0) } else { .None }
+            state.missing[id] = false
+            state.measured[id] = false
+        }
+        let owner = ordered[0].id
+        tree.nodes[owner].allocated = allocation
+        state.missing[owner] = allocation.is_none()
+        state.measured[owner] = allocation.is_some()
+    }
+}
+
+/// Add every node to its parent. Children always follow their parent in the node list.
+pub fn BuildState.aggregate(mut state: BuildState, mut tree: Tree) fails { ScanError } {
+    let id = tree.nodes.len()
+    while id > 1 {
+        id -= 1
+        let .Some(parent) = tree.nodes[id].parent else { continue }
+        let logical = sum(tree.nodes[parent].logical, tree.nodes[id].logical)?
+        let allocated = sum(tree.nodes[parent].allocated, tree.nodes[id].allocated)?
+        let files = tree.nodes[id].files
+        let folders = tree.nodes[id].folders + if tree.nodes[id].directory { 1u64 } else { 0 }
+        let partial = tree.nodes[id].partial
+        tree.nodes[parent].logical = .Some(logical)
+        tree.nodes[parent].allocated = .Some(allocated)
+        tree.nodes[parent].files += files
+        tree.nodes[parent].folders += folders
+        if partial { tree.nodes[parent].partial = true }
+        if state.measured[id] { state.measured[parent] = true }
+        if state.missing[id] { state.missing[parent] = true }
+        if state.incomplete[id] { state.incomplete[parent] = true }
+    }
+    for at in 0..tree.nodes.len() {
+        if tree.nodes[at].directory && state.missing[at] && !state.measured[at] { tree.nodes[at].allocated = .None }
+        let unknown_alias = tree.nodes[at].hardlink_alias && tree.nodes[at].allocated.is_none()
+        tree.nodes[at].allocated_partial = state.incomplete[at] || state.missing[at] || unknown_alias
+    }
+}
+
+priv fn sum(first: Option<u64>, second: Option<u64>) -> u64 fails { ScanError } {
+    try { std.u64.checked_add(first ?? 0, second ?? 0)? } catch {
+        std.Overflow { .. } => fail ScanError { message: "NTFS size total exceeds 64-bit range" }
+    }
+}
+
+/// The full path of a node, from the path of the scan root.
+pub fn node_path(root: [u16], nodes: Vec<Node>, id: u64) -> Vec<u16> {
+    let chain: Vec<u64> = []
+    let at = id
+    while nodes[at].parent is .Some(parent) {
+        chain.push(at)
+        at = parent
+    }
+    let path = root.to_vec()
+    while chain.try_pop() is .Some(next) { push_component(mut path, nodes[next].name) }
+    path
+}
+
+/// Paths compare by code point. An unpaired surrogate keeps its own value.
+pub fn code_points(units: [u16]) -> Vec<u32> {
+    let points = Vec.with_capacity<u32>(units.len())
+    let at: u64 = 0
+    while at < units.len() {
+        let unit = units[at]
+        at += 1
+        if std.utf16.is_high_surrogate(unit) && at < units.len() && std.utf16.is_low_surrogate(units[at]) {
+            points.push(std.utf16.surrogate_scalar(unit, units[at]))
+            at += 1
+        } else {
+            points.push(unit.to_u32())
+        }
+    }
+    points
+}

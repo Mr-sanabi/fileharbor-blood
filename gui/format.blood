@@ -1,0 +1,115 @@
+/// Number and date formats of the approved design.
+namespace fileharbor.gui
+
+/// The value in its largest unit, and that unit's index from bytes.
+priv fn scaled(value: u64) -> (f64, u64) {
+    let amount = value.to_f64()
+    let unit: u64 = 0
+    while amount >= 1024.0 && unit < 4 {
+        amount = amount / 1024.0
+        unit += 1
+    }
+    (amount, unit)
+}
+
+priv fn unit_name(unit: u64) -> str {
+    match unit {
+        0 => "B"
+        1 => "KB"
+        2 => "MB"
+        3 => "GB"
+        _ => "TB"
+    }
+}
+
+/// `amount` with a fixed number of decimals, rounded to nearest and halves to even.
+priv fn decimal(amount: f64, digits: u64) -> str {
+    let power: u64 = 1
+    for _ in 0..digits { power *= 10 }
+    let exact = amount * power.to_f64()
+    let units = exact.to_u64()
+    let rest = exact - units.to_f64()
+    if rest > 0.5 || rest == 0.5 && units % 2 == 1 { units += 1 }
+    let text = "${units / power}"
+    if digits > 0 {
+        let tail = "${units % power}"
+        text.push(".")
+        for _ in tail.len()..digits { text.push("0") }
+        text.push(tail)
+    }
+    text
+}
+
+/// A size in the table: `237 B`, `898.0 KB`, `303.6 GB`. Units are binary, as in Explorer.
+pub fn size(value: u64) -> str {
+    let (amount, unit) = scaled(value)
+    if unit == 0 { return "$value B" }
+    "${decimal(amount, 1)} ${unit_name(unit)}"
+}
+
+/// A size with three significant digits: `1.70 TB`, `15.9 GB`, `810 MB`.
+pub fn short_size(value: u64) -> str {
+    let (amount, unit) = scaled(value)
+    if unit == 0 { return "$value B" }
+    // Round first, so that 9.996 shows as 10.0 and not as 10.00.
+    let text = decimal(amount, 2)
+    if text.len() > 4 { text = decimal(amount, 1) }
+    if text.len() > 4 { text = decimal(amount, 0) }
+    "$text ${unit_name(unit)}"
+}
+
+/// A count with thousands separators: `70,049`.
+pub fn count(value: u64) -> str {
+    let digits = "$value"
+    let text = ""
+    for at in 0..digits.len() {
+        if at != 0 && (digits.len() - at) % 3 == 0 { text.push(",") }
+        text.push(digits[at..at + 1])
+    }
+    text
+}
+
+/// A share of the parent: `54.2 %`.
+pub fn percent(fraction: f64) -> str { "${decimal(fraction * 100.0, 1)} %" }
+
+priv fn two(value: u64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+/// Elapsed time as `mm:ss`, or `h:mm:ss` from one hour.
+pub fn clock(seconds: u64) -> str {
+    let tail = "${two(seconds / 60 % 60)}:${two(seconds % 60)}"
+    if seconds < 3600 { tail } else { "${seconds / 3600}:$tail" }
+}
+
+/// Seconds with one decimal, from nanoseconds: `6.8 s`.
+pub fn seconds(ns: u64) -> str { "${decimal(ns.to_f64() / 1_000_000_000.0, 1)} s" }
+
+/// A calendar date as `dd.mm.yyyy`.
+pub fn date(day: u64, month: u64, year: u64) -> str { "${two(day)}.${two(month)}.$year" }
+
+/// A size in the table. `≥` marks a total that misses some data.
+pub fn bytes(value: Option<u64>, partial: bool) -> str {
+    let .Some(known) = value else { return "—" }
+    if partial { "≥${size(known)}" } else { size(known) }
+}
+
+pub fn counted(value: u64, partial: bool) -> str {
+    if partial { "≥${count(value)}" } else { count(value) }
+}
+
+/// The parts of a path box without focus: `D:\ › steam › common`.
+pub fn breadcrumb(path: str) -> Vec<str> {
+    let drive = path.len() >= 3 && is_letter(path.byte(0)) && path.byte(1) == ':' && is_slash(path.byte(2))
+    if !drive { return [path.clone()] }
+    let parts: Vec<str> = [path[0..3].clone()]
+    let start: u64 = 3
+    for at in 3..path.len() + 1 {
+        if at < path.len() && !is_slash(path.byte(at)) { continue }
+        if at > start { parts.push(path[start..at].clone()) }
+        start = at + 1
+    }
+    parts
+}
+
+priv fn is_slash(byte: u8) -> bool { byte == '\\' || byte == '/' }
+
+priv fn is_letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' }

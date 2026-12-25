@@ -1,0 +1,323 @@
+/// Decoding of one MFT file record. Every bound is checked before it is read, so a damaged record
+/// fails with [[ScanError]] instead of trapping.
+namespace fileharbor
+
+/// Why a scan, or one record of it, could not continue.
+@derive(Eq, Show)
+pub struct ScanError {
+    pub message: str
+}
+
+pub const INDEX_MASK: u64 = 0xffff_ffff_ffff
+pub const DATA_COMPRESSED: u16 = 1
+pub const DATA_SPARSE: u16 = 0x8000
+priv const DATA_ENCRYPTED: u16 = 0x4000
+priv const FILE_SIGNATURE: u32 = 0x454c_4946
+priv const END_MARKER: u32 = 0xffff_ffff
+
+@derive(Eq, Show)
+pub struct Name {
+    pub parent: u64
+    pub namespace_id: u8
+    pub text: Vec<u16>
+}
+
+/// A run of clusters on the volume.
+@derive(Copy, Eq, Show)
+pub struct Extent {
+    pub start: u64
+    pub count: u64
+}
+
+@derive(Eq, Show)
+pub struct Record {
+    pub sequence: u16 = 0
+    pub directory: bool = false
+    pub links: u16 = 0
+    pub base: u64 = 0
+    pub attributes: Option<u32> = .None
+    pub modified: Option<i64> = .None
+    pub names: Vec<Name> = []
+    pub has_list: bool = false
+    pub extensions: Option<Vec<u64>> = .None
+    pub logical: Option<u64> = .None
+    pub allocated: Option<u64> = .None
+    pub resident: bool = false
+    pub data_flags: u16 = 0
+    pub reparse_tag: Option<u32> = .None
+    pub runs: Vec<Extent> = []
+}
+
+pub fn u16_at(data: [u8], offset: u64) -> u16 { std.bytes.load_u16_le(data, offset) }
+
+pub fn u32_at(data: [u8], offset: u64) -> u32 { std.bytes.load_u32_le(data, offset) }
+
+pub fn u64_at(data: [u8], offset: u64) -> u64 { std.bytes.load_u64_le(data, offset) }
+
+/// Milliseconds since the Unix epoch, or `.None` for an unset NTFS time.
+pub fn timestamp(ticks: u64) -> Option<i64> {
+    if ticks == 0 { .None } else { .Some((ticks / 10_000).to_i64() - 11_644_473_600_000) }
+}
+
+/// How a record reached memory. Raw sectors still hold their update-sequence array.
+@derive(Copy)
+pub struct RecordForm {
+    pub protected: bool = false
+    pub mft_header: bool = false
+}
+
+pub fn decode(mut data: [u8], record_form: RecordForm) -> Record fails { ScanError } {
+    let RecordForm { protected, mft_header } = record_form
+    if data.len() < 512 || data.len() > 65536 || data.len() % 512 != 0 || u32_at(data, 0) != FILE_SIGNATURE {
+        fail ScanError { message: "Invalid FILE record segment" }
+    }
+    let first = u16_at(data, 20).to_u64()
+    let flags = u16_at(data, 22)
+    let used = u32_at(data, 24).to_u64()
+    if first < 42
+        || first % 8 != 0
+        || first + 4 > used
+        || used > data.len()
+        || u32_at(data, 28) != data.len()
+        || flags & 1 == 0
+    {
+        fail ScanError { message: "Invalid in-use FILE record bounds" }
+    }
+    if protected { fixup(mut data, first)? }
+    let record = Record {
+        sequence: u16_at(data, 16)
+        links: u16_at(data, 18)
+        directory: flags & 2 != 0
+        base: u64_at(data, 32)
+    }
+    if record.sequence == 0 || (record.base != 0 && (record.base >> 48 == 0 || mft_header)) {
+        fail ScanError { message: "Invalid FILE record sequence or extension reference" }
+    }
+    let data_unknown = false
+    let offset = first
+    while offset + 4 <= used {
+        let kind = u32_at(data, offset)
+        if kind == END_MARKER {
+            if record.reparse_tag.is_some() && record.attributes is .Some(attributes) {
+                record.attributes = .Some(attributes | 0x400)
+            }
+            // Windows metadata supplies sizes that this record cannot describe by itself.
+            if data_unknown {
+                record.logical = .None
+                record.allocated = .None
+                record.resident = false
+                record.data_flags = 0
+            }
+            return record
+        }
+        if offset + 16 > used { fail ScanError { message: "Truncated attribute header" } }
+        let length = u32_at(data, offset + 4).to_u64()
+        let form = data[offset + 8]
+        let named = data[offset + 9] != 0
+        let minimum: u64 = if form == 1 { 64 } else { 24 }
+        if form > 1 || length < minimum || length % 8 != 0 || length > used - offset {
+            fail ScanError { message: "Invalid attribute bounds or form" }
+        }
+        let attribute = data[offset..offset + length]
+        match kind {
+            0x10 => {
+                if form != 0 || named || record.attributes.is_some() {
+                    fail ScanError { message: "Unexpected STANDARD_INFORMATION attribute" }
+                }
+                let value = resident(attribute, 36)?
+                record.modified = timestamp(u64_at(value, 8))
+                record.attributes = .Some(u32_at(value, 32))
+            }
+            0x20 => {
+                if mft_header || record.has_list || record.base != 0 || named {
+                    fail ScanError { message: "Unexpected ATTRIBUTE_LIST attribute" }
+                }
+                record.has_list = true
+                if form == 0 {
+                    record.extensions = .Some(attribute_references(resident(attribute, 26)?)?)
+                }
+            }
+            0x30 => {
+                if form != 0 || named {
+                    fail ScanError { message: "Unexpected FILE_NAME attribute form" }
+                }
+                record.names.push(file_name(resident(attribute, 66)?)?)
+            }
+            // Only the first part of a split DATA attribute describes the whole file.
+            0x80 if !named && !((record.has_list || record.base != 0) && form == 1 && u64_at(attribute, 16) != 0) => {
+                try { decode_data(mut record, attribute, form, mft_header)? } catch {
+                    why => {
+                        if mft_header { fail why }
+                        data_unknown = true
+                    }
+                }
+            }
+            0xc0 => {
+                let tag: u32 = if form == 0 { u32_at(resident(attribute, 8)?, 0) } else { 0 }
+                record.reparse_tag = merge_reparse(record.reparse_tag, tag)
+            }
+            _ => {}
+        }
+        offset += length
+    }
+    fail ScanError { message: "Missing FILE record attribute terminator" }
+}
+
+/// Two different tags on one file leave its reparse kind unknown, which tag 0 stands for.
+pub fn merge_reparse(known: Option<u32>, tag: u32) -> Option<u32> {
+    if known is .Some(previous) && previous != tag { .Some(0) } else { .Some(tag) }
+}
+
+priv fn file_name(value: [u8]) -> Name fails { ScanError } {
+    let units = value[64].to_u64()
+    let namespace_id = value[65]
+    if units == 0 || 66 + 2 * units > value.len() || namespace_id > 3 {
+        fail ScanError { message: "Invalid FILE_NAME name or namespace" }
+    }
+    let text = Vec.with_capacity<u16>(units)
+    for index in 0..units { text.push(u16_at(value, 66 + 2 * index)) }
+    Name { parent: u64_at(value, 0), namespace_id, text }
+}
+
+priv fn fixup(mut data: [u8], first: u64) fails { ScanError } {
+    let offset = u16_at(data, 4).to_u64()
+    let count = u16_at(data, 6).to_u64()
+    if count != data.len() / 512 + 1 || offset < 42 || offset % 2 != 0 || offset + 2 * count > std.num.min(first, 510) {
+        fail ScanError { message: "Invalid FILE update-sequence array" }
+    }
+    let sequence = u16_at(data, offset)
+    for sector in 1..count {
+        let tail = sector * 512 - 2
+        if u16_at(data, tail) != sequence {
+            fail ScanError { message: "FILE record update-sequence mismatch" }
+        }
+        let replacement = offset + 2 * sector
+        data[tail] = data[replacement]
+        data[tail + 1] = data[replacement + 1]
+    }
+}
+
+priv fn resident(attribute: [u8], minimum: u64) -> [u8] fails { ScanError } {
+    let length = u32_at(attribute, 16).to_u64()
+    let offset = u16_at(attribute, 20).to_u64()
+    if offset < 24 || offset > attribute.len() || length < minimum || length > attribute.len() - offset {
+        fail ScanError { message: "Invalid resident attribute bounds" }
+    }
+    attribute[offset..offset + length]
+}
+
+priv fn attribute_references(list: [u8]) -> Vec<u64> fails { ScanError } {
+    let references: Vec<u64> = []
+    let at: u64 = 0
+    while at < list.len() {
+        let value = list[at..]
+        if value.len() < 26 { fail ScanError { message: "Truncated attribute list entry" } }
+        let kind = u32_at(value, 0)
+        let length = u16_at(value, 4).to_u64()
+        let name_len = value[6].to_u64()
+        let name_offset = value[7].to_u64()
+        if kind == 0
+            || kind == END_MARKER
+            || length < 26
+            || length > value.len()
+            || length % 8 != 0
+            || (name_len != 0 && (name_offset < 26 || name_offset + 2 * name_len > length))
+        {
+            fail ScanError { message: "Invalid attribute list entry bounds" }
+        }
+        let reference = u64_at(value, 16)
+        if reference >> 48 == 0 { fail ScanError { message: "Invalid attribute list sequence" } }
+        references.push(reference)
+        at += length
+    }
+    references.sort_unstable()
+    references.dedup()
+    references
+}
+
+priv fn decode_data(mut record: Record, data: [u8], form: u8, mft_header: bool) fails { ScanError } {
+    let raw_flags = u16_at(data, 12)
+    if record.logical.is_some() || raw_flags & ~(DATA_COMPRESSED | DATA_SPARSE | DATA_ENCRYPTED) != 0 {
+        fail ScanError { message: "Unsupported or duplicate unnamed DATA attribute" }
+    }
+    if mft_header && raw_flags != 0 { fail ScanError { message: "Unexpected MFT DATA flags" } }
+    // Encryption keeps the ordinary mapping header and does not change size accounting.
+    let flags = raw_flags & ~DATA_ENCRYPTED
+    record.data_flags = flags
+    if form == 0 {
+        record.logical = .Some(resident(data, 0)?.len())
+        record.resident = true
+        return
+    }
+    let highest = u64_at(data, 24).to_i64()
+    let mapping = u16_at(data, 32).to_u64()
+    let allocated = u64_at(data, 40)
+    let logical = u64_at(data, 48)
+    let initialized = u64_at(data, 56)
+    let largest = std.i64.MAX.to_u64()
+    if u64_at(data, 16) != 0
+        || highest < -1
+        || highest >= INDEX_MASK.to_i64()
+        || mapping < 64
+        || mapping >= data.len()
+        || initialized > logical
+        || logical > largest
+        || allocated > largest
+    {
+        fail ScanError { message: "Invalid or extended unnamed DATA mapping" }
+    }
+    if highest == -1 {
+        if mft_header || allocated != 0 || logical != 0 || data[mapping] != 0 {
+            fail ScanError { message: "Invalid empty unnamed DATA mapping" }
+        }
+    } else if flags != 0 {
+        if mapping < 72 { fail ScanError { message: "Unsupported sparse or compressed DATA mapping" } }
+        allocated = u64_at(data, 64)
+        if allocated > largest { fail ScanError { message: "Invalid compressed or sparse allocation" } }
+    } else if allocated < logical {
+        fail ScanError { message: "Invalid uncompressed DATA allocation" }
+    }
+    record.logical = .Some(logical)
+    record.allocated = .Some(allocated)
+    if mft_header { record.runs = decode_runs(data[mapping..], highest.to_u64() + 1)? }
+}
+
+priv fn decode_runs(data: [u8], expected: u64) -> Vec<Extent> fails { ScanError } {
+    let runs: Vec<Extent> = []
+    let cluster: i64 = 0
+    let coverage: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let header = data[at]
+        let payload = data[at + 1..]
+        if header == 0 {
+            if coverage == expected { return runs }
+            fail ScanError { message: "Invalid MFT mapping coverage" }
+        }
+        let length = (header & 15).to_u64()
+        let delta = (header >> 4).to_u64()
+        if length < 1 || length > 8 || delta < 1 || delta > 8 || length + delta > payload.len() {
+            fail ScanError { message: "Invalid or sparse MFT mapping pair" }
+        }
+        let count = little_endian(payload[..length], 0)
+        let sign: u8 = if payload[length + delta - 1] & 128 != 0 { 255 } else { 0 }
+        let step = little_endian(payload[length..length + delta], sign).to_i64()
+        cluster = std.i64.checked_add(cluster, step) ?? -1
+        if cluster < 0 { fail ScanError { message: "Invalid MFT mapping LCN" } }
+        if count == 0 || count > expected - coverage { fail ScanError { message: "Invalid MFT mapping coverage" } }
+        coverage += count
+        runs.push(Extent { start: cluster.to_u64(), count })
+        at += 1 + length + delta
+    }
+    fail ScanError { message: "Missing MFT mapping terminator" }
+}
+
+/// The integer in up to eight little-endian bytes, with `fill` standing in for the missing high ones.
+priv fn little_endian(bytes: [u8], fill: u8) -> u64 {
+    let value: u64 = 0
+    for index in 0u64..8 {
+        let byte = if index < bytes.len() { bytes[index] } else { fill }
+        value |= byte.to_u64() << (8 * index)
+    }
+    value
+}

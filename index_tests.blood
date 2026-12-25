@@ -1,0 +1,203 @@
+namespace fileharbor
+
+priv const JUNCTION: u32 = 0xa000_0003
+
+priv const GIB: u64 = 1 << 30
+
+priv fn wide(text: str) -> Vec<u16> { std.utf16.utf8_to_utf16(text) }
+
+/// "Żółć-💾" as NTFS stores it.
+priv fn unicode_name() -> Vec<u16> { wide("Żółć-💾") }
+
+priv fn measured(logical: u64, allocated: u64) -> Option<Metrics> {
+    .Some(Metrics { logical, allocated, modified: .None })
+}
+
+priv fn accept_message(mut index: Index, ordinal: u64, move record: Option<Record>) -> str {
+    try {
+        index.accept(ordinal, move record, 3)?
+        ""
+    } catch { ScanError { message } => message.clone() }
+}
+
+priv fn resolve_message(index: Index, name: str) -> str needs { Win32 } {
+    try {
+        let _ = index.resolve_root([wide(name)])?
+        ""
+    } catch { ScanError { message } => message.clone() }
+}
+
+test "ordinary and resident compressed metrics use NTFS accounting" {
+    let record = Record { attributes: .Some(0), resident: true, logical: .Some(17) }
+    assert parsed_metrics(IndexedRecord.from_record(record)) == measured(17, 24)
+    record.attributes = .Some(0x800)
+    record.data_flags = DATA_COMPRESSED
+    assert parsed_metrics(IndexedRecord.from_record(record)) == measured(17, 17)
+    record.resident = false
+    record.allocated = .Some(4096)
+    assert parsed_metrics(IndexedRecord.from_record(record)).is_none()
+    record.attributes = .Some(0x200)
+    record.data_flags = DATA_SPARSE
+    assert parsed_metrics(IndexedRecord.from_record(record)).is_none()
+    record.attributes = .Some(0)
+    record.data_flags = 0
+    assert parsed_metrics(IndexedRecord.from_record(record)) == measured(17, 4096)
+}
+
+test "indexed record distinguishes absence from present boundary values" {
+    let missing = IndexedRecord.from_record(Record {})
+    assert missing.logical().is_none()
+    assert missing.allocated().is_none()
+    assert missing.modified().is_none()
+    assert missing.attributes().is_none()
+    assert missing.reparse_tag().is_none()
+
+    let present = IndexedRecord.from_record(Record {
+        logical: .Some(std.u64.MAX)
+        allocated: .Some(0)
+        modified: .Some(std.i64.MIN)
+        attributes: .Some(0)
+        reparse_tag: .Some(WOF)
+    })
+    assert present.logical() == .Some(std.u64.MAX)
+    assert present.allocated() == .Some(0)
+    assert present.modified() == .Some(std.i64.MIN)
+    assert present.attributes() == .Some(0)
+    assert present.reparse_tag() == .Some(WOF)
+    present.merge_reparse(JUNCTION)
+    assert present.reparse_tag() == .Some(0)
+}
+
+priv fn traversable_with_tag(tag: u32) -> bool {
+    traversable(IndexedRecord.from_record(Record { directory: true, attributes: .Some(BLOCKED), reparse_tag: .Some(tag) }))
+}
+
+test "namespace registration ignores DOS names and matches the full parent reference" {
+    let parent: u64 = (2 << 48) | 32
+    let children = Map.new<u64, Siblings>()
+    let names: Vec<Name> = [
+        Name { parent, namespace_id: 2, text: wide("SHORT~1") },
+        Name { parent, namespace_id: 1, text: unicode_name() },
+        Name { parent, namespace_id: 3, text: unicode_name() },
+    ]
+    assert register_names(mut children, 123, move names) == 0
+    assert children.len() == 1
+    assert !children.contains((3 << 48) | 32)
+    let .Some(siblings) = children.get_view(parent) else { fail ScanError { message: "parent is missing" } }
+    assert siblings.entries.len() == 1
+    assert siblings.entries[0].name == unicode_name()
+    assert siblings.entries[0].reference == 123
+    assert siblings.conflicts.is_empty()
+    let blocked: Vec<u32> = [0, WOF, JUNCTION, 0xa000_000c, 0x9000_001c]
+    for tag in blocked { assert !traversable_with_tag(tag) }
+    let cloud: Vec<u32> = [0x9000_001a, 0x9000_601a, 0x9000_f01a]
+    for tag in cloud { assert traversable_with_tag(tag) }
+}
+
+priv fn cloud_file(logical: Option<u64>, allocated: Option<u64>, resident: bool) -> Option<Metrics> {
+    cloud_metrics(IndexedRecord.from_record(Record {
+        attributes: .Some(0x200 | BLOCKED)
+        logical
+        allocated
+        resident
+        data_flags: DATA_SPARSE
+        reparse_tag: .Some(0x9000_601a)
+    }))
+}
+
+test "cloud files count only their local data" {
+    assert cloud_file(.Some(9_000), .Some(0), false) == measured(9_000, 0)
+    assert cloud_file(.Some(9_000), .Some(4_096), false) == measured(9_000, 4_096)
+    assert cloud_file(.Some(20), .None, true) == measured(20, 24)
+    assert cloud_file(.None, .None, false).is_none()
+}
+
+test "namespace hash collisions preserve distinct names and conflicting references" {
+    let siblings: Siblings = std.Default.default()
+    siblings.insert(17, [65], 1)
+    siblings.insert(17, [66], 2)
+    siblings.insert(17, [65], 3)
+    siblings.insert(17, [65], 3)
+
+    assert siblings.find(17, [65]) == .Some(0)
+    assert siblings.find(17, [66]) == .Some(1)
+    assert siblings.find(17, [67]).is_none()
+    assert siblings.entries.len() == 2
+    assert siblings.entries[0].reference == 1
+    assert siblings.entries[1].reference == 2
+    let conflicting: Vec<u64> = [3]
+    assert siblings.conflicts.get_cloned(0) == .Some(conflicting)
+    assert !siblings.conflicts.contains(1)
+}
+
+test "index preserves the hardlink count when it releases parsed names" {
+    let parent: u64 = (1 << 48) | ROOT_RECORD
+    let index: Index = std.Default.default()
+    let cases: Vec<(bool, u16)> = [(false, 1), (true, 2)]
+    for offset in 0..cases.len() {
+        let (has_list, expected_links) = cases[offset]
+        let ordinal = RESERVED + offset
+        let names: Vec<Name> = [
+            Name { parent, namespace_id: 2, text: wide("LONG~1") },
+            Name { parent, namespace_id: 1, text: wide("long filename") },
+        ]
+        index.insert(ordinal, Record { sequence: 1, links: 2, names, has_list })
+        let .Some(record) = index.records.get_cloned((1 << 48) | ordinal) else { fail ScanError { message: "record is missing" } }
+        assert record.links == expected_links
+    }
+}
+
+test "root resolution rejects a junction reported in an extension" {
+    provide { Win32 } {
+        let root: u64 = (1 << 48) | ROOT_RECORD
+        let reference: u64 = (1 << 48) | RESERVED
+        let extension: u64 = (2 << 48) | (RESERVED + 1)
+        let index: Index = std.Default.default()
+        index.insert(ROOT_RECORD, Record { sequence: 1, directory: true, attributes: .Some(0) })
+        index.insert(RESERVED, Record {
+            sequence: 1
+            directory: true
+            attributes: .Some(0)
+            names: [Name { parent: root, namespace_id: 1, text: wide("selected") }]
+            has_list: true
+            extensions: .Some([extension])
+        })
+        let (selected, path) = index.resolve_root([wide("SELECTED")])?
+        assert selected == reference && path == wide("\\selected")
+        index.insert(RESERVED + 1, Record { sequence: 2, base: reference, reparse_tag: .Some(JUNCTION) })
+        index.resolve_extensions()?
+        assert resolve_message(index, "selected") == "Selected path includes an unverified directory or reparse point"
+    }
+}
+
+test "sizes from an extension replace only unknown sizes" {
+    let extension = Record { logical: .Some(1_000), allocated: .Some(4_096) }
+    let base = IndexedRecord.from_record(Record { attributes: .Some(0x20), has_list: true })
+    base.merge_sizes(Record {})
+    assert parsed_metrics(base).is_none()
+    base.merge_sizes(extension)
+    assert parsed_metrics(base) == measured(1_000, 4_096)
+    base.merge_sizes(extension)
+    assert parsed_metrics(base).is_none()
+    assert base.logical().is_none()
+}
+
+test "record limit follows free memory and keeps the previous capacity" {
+    assert record_limit(.None) == MIN_RECORD_LIMIT
+    assert record_limit(.Some(GIB)) == MIN_RECORD_LIMIT
+    assert record_limit(.Some(8 * GIB)) == 12 << 20
+    let sizes: Vec<u64> = [2, 8, 64]
+    for gib in sizes { assert record_limit(.Some(gib * GIB)) * BYTES_PER_RECORD <= gib * GIB / 4 * 3 }
+    assert record_limit(.Some(std.u64.MAX)) > MIN_RECORD_LIMIT
+}
+
+test "exceeding the record limit fails before storing more records" {
+    let index = test_index()
+    assert accept_message(mut index, RESERVED, .Some(test_record(ROOT, "a"))) == ""
+    let extension = Record { base: (1 << 48) | RESERVED, ..test_record(ROOT, "b") }
+    assert accept_message(mut index, RESERVED + 1, .Some(extension)) == ""
+    assert accept_message(mut index, RESERVED + 2, .Some(test_record(ROOT, "c"))).contains("Not enough free memory")
+    assert index.records.len() == 2 && index.extensions.len() == 1
+    assert accept_message(mut index, RESERVED + 3, .None) == ""
+    assert index.lost == 1
+}

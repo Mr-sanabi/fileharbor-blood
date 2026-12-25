@@ -1,0 +1,211 @@
+/// The bars around the content: the toolbar, the tabs, the status line, the menus and the dialog.
+namespace fileharbor.gui
+
+pub fn path_field() -> ui.Id { ui.key("window").child("content").child("toolbar").child("path").child("edit") }
+
+pub fn extension_field() -> ui.Id { ui.key("window").child("content").child("tabs").child("custom").child("field") }
+
+/// A text field without a frame of its own, one line high.
+priv fn input(mut v: ui.View<Msg>, colors: Palette) -> ui.FieldSpec {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ink(colors.input_text)), font: regular(), pad: ui.Insets.zero() })
+    ui.FieldSpec { h: fixed(18.0), style }
+}
+
+pub fn toolbar(mut v: ui.View<Msg>, app: App, art: Art) {
+    let colors = art.colors
+    let bar = filled(mut v, colors.bar)
+    let idle = app.job.is_none()
+    v.row("toolbar", ui.Box { style: bar, h: fixed(39.0), gap: 8.0, pad: insets(10.0, 5.0, 10.0, 6.0) }) { mut v =>
+        button(mut v, art, "open", Button { label: "Open", icon: .Some((.OpenFolder, 16)), dropdown: true, enabled: idle }, .OpenMenu { menu: .Open })
+        let style = v.style(ui.Style { bg: .Some(ink(colors.input)), border_w: 1.0, border: .Some(ink(colors.input_line)), radius: 4.0, clip_children: true })
+        v.row("path", ui.Box { style, h: fixed(28.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            if app.editing && idle {
+                v.field("edit", "Folder to scan", app.path, input(mut v, colors)) { move text => .Path { text } }
+                v.on_key(.Enter, ui.Mods {}, .Scan)
+                v.on_key(.Escape, ui.Mods {}, .LeavePath)
+            } else {
+                breadcrumbs(mut v, app.path, colors)
+            }
+        }
+        if !app.editing && idle { v.on_click(.EditPath) }
+        let label = app.scan_label()
+        let (look, icon): (Look, Option<(Icon, u64)>) = match label {
+            "Stop" => (.Stop, .Some((.Stop, 12)))
+            "Rescan" => (.Primary, .Some((.Rescan, 14)))
+            _ => (.Primary, .None)
+        }
+        button(mut v, art, "scan", Button { label, icon, look, min_width: 52.0, enabled: !idle || app.path.trim() != "" }, .Scan)
+        button(mut v, art, "settings", Button { icon: .Some((.Gear, 14)), width: fixed(28.0) }, .OpenMenu { menu: .Settings })
+    }
+}
+
+priv fn breadcrumbs(mut v: ui.View<Msg>, path: str, colors: Palette) {
+    if path == "" {
+        let hint = lettering(mut v, colors.placeholder, regular(), .Left)
+        caption(mut v, "hint", "Type a path or pick a drive below", .Fill, hint)
+        return
+    }
+    let plain = lettering(mut v, colors.input_text, regular(), .Left)
+    let last = lettering(mut v, colors.crumb_last, regular(), .Left)
+    let separator = lettering(mut v, colors.crumb_separator, regular(), .Center)
+    let parts = breadcrumb(path)
+    for at in 0..parts.len() {
+        if at > 0 { v.row_at("separator", at, ui.Box { align: .Center, w: .Hug, h: .Fill }) { mut v => caption(mut v, "text", "›", fixed(18.0), separator) } }
+        v.row_at("part", at, ui.Box { align: .Center, w: .Hug, h: .Fill }) { mut v =>
+            caption(mut v, "text", parts[at], .Hug, if at + 1 == parts.len() { last } else { plain })
+        }
+    }
+}
+
+/// The scan reports no progress, so a segment sweeps across every 1.6 seconds.
+pub fn progress(mut v: ui.View<Msg>, app: App, colors: Palette) {
+    let .Some(job) = app.job else { return }
+    let width = v.width()
+    let segment = width / 4.0
+    let phase = ((std.perf.now_ns() - job.started) % 1_600_000_000).to_f32() / 1_600_000_000.0
+    let left = (width + segment) * phase - segment
+    let start = std.num.max(left, 0.0)
+    let end = std.num.min(left + segment, width)
+    let track = filled(mut v, colors.progress_track)
+    let line = filled(mut v, colors.accent)
+    v.row("progress", ui.Box { style: track, h: fixed(3.0), pad: insets(start, 0.0, 0.0, 0.0) }) { mut v =>
+        v.rect("segment", ui.Box { style: line, w: fixed(std.num.max(end - start, 0.0)), h: fixed(3.0) })
+    }
+}
+
+pub fn extension_label(app: App) -> str {
+    match app.choice {
+        .Some(.Preset { index }) => ".${PRESETS[index]} ▾"
+        .Some(.Custom) => "Custom ▾"
+        .None => "Extension ▾"
+    }
+}
+
+pub fn tabs(mut v: ui.View<Msg>, app: App, art: Art) {
+    let colors = art.colors
+    let bar = filled(mut v, colors.bar)
+    let tab: Option<Tab> = if app.results is .Some(results) { .Some(results.tab) } else { .None }
+    let ready = app.job.is_none() && app.view.is_some()
+    v.row("tabs", ui.Box { style: bar, h: fixed(34.0), gap: 2.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+        let base = Button { look: .Tab, height: 26.0 }
+        button(mut v, art, "files", Button { label: "Files", active: tab.is_none(), ..base }, .Back)
+        button(mut v, art, "images", Button { label: "Images", active: tab == .Some(.Images), enabled: ready, ..base }, .Images)
+        button(mut v, art, "duplicates", Button { label: "Duplicates", active: tab == .Some(.Duplicates), enabled: ready, ..base }, .Duplicates)
+        v.spacer("space", .Fill, .Fill)
+        if app.view.is_some() && !app.scanning() {
+            button(mut v, art, "extension", Button { label: extension_label(app), enabled: ready, ..base }, .OpenMenu { menu: .Extension })
+            if app.choice is .Some(.Custom) {
+                let box = v.style(ui.Style { bg: .Some(ink(colors.input)), border_w: 1.0, border: .Some(ink(colors.input_line)), radius: 4.0, clip_children: true })
+                v.stack("custom", ui.Box { style: box, w: fixed(108.0), h: fixed(26.0), pad: ui.Insets.xy(9.0, 4.0) }) { mut v =>
+                    if app.custom == "" {
+                        let hint = lettering(mut v, colors.placeholder, regular(), .Left)
+                        caption(mut v, "hint", "e.g. jpg", .Fill, hint)
+                    }
+                    v.field("field", "File extension", app.custom, input(mut v, colors)) { move text => .Custom { text } }
+                    v.on_key(.Enter, ui.Mods {}, .Find)
+                }
+            }
+            let found = tab == .Some(.Extension)
+            button(mut v, art, "find", Button { label: "Find", icon: .Some((.Search, 13)), active: found, enabled: ready && app.choice.is_some(), ..base }, .Find)
+            button(mut v, art, "columns", Button { label: "Columns ▾", enabled: ready && app.results.is_none(), ..base }, .OpenMenu { menu: .Columns })
+        }
+    }
+}
+
+/// The parts before a tab are separated by lines. The part after it stands on the right.
+pub fn status(mut v: ui.View<Msg>, app: App, colors: Palette) {
+    let line = filled(mut v, colors.bar_line)
+    let bar = filled(mut v, colors.status)
+    let text = lettering(mut v, colors.status_text, regular(), .Left)
+    let dim = lettering(mut v, colors.status_dim, regular(), .Right)
+    let mark = filled(mut v, colors.status_line)
+    v.rect("status line", ui.Box { style: line, h: fixed(1.0) })
+    let halves = app.status.split("\t")
+    let items = halves[0].split(" · ")
+    v.row("status", ui.Box { align: .Center, style: bar, h: fixed(STATUS - 1.0) }) { mut v =>
+        for at in 0..items.len() {
+            let last = at + 1 == items.len()
+            let width: ui.Sizing = if last { .Fill } else { .Hug }
+            v.row_at("item", at, ui.Box { align: .Center, w: width, h: .Fill, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => caption(mut v, "text", items[at], width, text) }
+            if !last {
+                v.col_at("mark", at, ui.Box { w: fixed(1.0), h: .Fill, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+                    v.rect("line", ui.Box { style: mark, w: fixed(1.0), h: .Fill })
+                }
+            }
+        }
+        if halves.len() > 1 {
+            v.row("right", ui.Box { align: .Center, w: .Hug, h: .Fill, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => caption(mut v, "text", halves[1], .Hug, dim) }
+        }
+    }
+}
+
+pub fn menus(mut v: ui.View<Msg>, app: App, colors: Palette) {
+    let .Some(menu) = app.menu else { return }
+    let under_toolbar: f32 = 37.0
+    let under_tabs: f32 = 72.0
+    let right = v.width() - 10.0
+    match menu {
+        .Open => {
+            let items: Vec<Item> = [Item { label: "Drives", enabled: false }]
+            for at in 0..app.drives.len() {
+                let drive = app.drives[at]
+                let label = if drive.supported { drive.name.clone() } else { "${drive.name} · ${drive.kind}" }
+                items.push(Item { label, checked: drive.root == app.path, enabled: drive.supported, msg: .PickDrive { index: at } })
+            }
+            if app.drives.len() == 0 { items.push(Item { label: "No local drives", enabled: false }) }
+            items.push(Item { label: "", line: true })
+            items.push(Item { label: "Directory", enabled: false })
+            items.push(Item { label: "Choose folder…", msg: .Browse })
+            popup(mut v, colors, 10.0, under_toolbar, 260.0, items)
+        }
+        .Settings => {
+            let items: Vec<Item> = [
+                Item { label: "Show in Explorer", enabled: app.can_reveal(), msg: .Reveal },
+                Item { label: "", line: true },
+                Item { label: if app.dark { "Light theme" } else { "Dark theme" }, msg: .Theme },
+            ]
+            popup(mut v, colors, right - 180.0, under_toolbar, 180.0, items)
+        }
+        .Columns => {
+            let items: Vec<Item> = []
+            for at in 1..TITLES.len() {
+                let column = TITLES[at].0
+                items.push(Item { label: TITLES[at].1.clone(), checked: app.hidden & bit(column) == 0, msg: .Toggle { column } })
+            }
+            popup(mut v, colors, right - 160.0, under_tabs, 160.0, items)
+        }
+        .Extension => {
+            let items: Vec<Item> = []
+            for at in 0..PRESETS.len() {
+                items.push(Item { label: ".${PRESETS[at]}", checked: app.choice == .Some(.Preset { index: at }), msg: .Extension { choice: .Preset { index: at } } })
+            }
+            items.push(Item { label: "", line: true })
+            items.push(Item { label: "Custom extension…", checked: app.choice == .Some(.Custom), msg: .Extension { choice: .Custom } })
+            let after = tab_width(mut v, "Columns ▾", 0.0) + tab_width(mut v, "Find", 13.0) + 4.0
+            if app.choice is .Some(.Custom) { after += 110.0 }
+            let own = tab_width(mut v, extension_label(app), 0.0)
+            popup(mut v, colors, std.num.max(right - after - own, 10.0), under_tabs, 170.0, items)
+        }
+    }
+}
+
+pub fn dialog(mut v: ui.View<Msg>, app: App, art: Art) {
+    if app.confirm.is_none() { return }
+    let colors = art.colors
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)) })
+    v.col("dialog", ui.Box { style: cover, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Confirm { restart: false })
+        v.key(.Enter, ui.Mods {}, .Confirm { restart: true })
+        let panel = v.style(ui.Style { overlay: true, bg: .Some(ink(colors.card)), border_w: 1.0, border: .Some(ink(colors.input_line)), radius: 8.0 })
+        v.col("panel", ui.Box { style: panel, w: fixed(440.0), h: .Hug, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+            let title = lettering(mut v, colors.text, semibold(15.0), .Left)
+            let text = lettering(mut v, colors.muted, regular(), .Left)
+            v.text_box("title", "Administrator permissions required", .Fill, fixed(20.0), title)
+            v.text_box("text", "Scanning an NTFS volume requires administrator permissions. Restart FileHarbor as administrator and scan the selected location?", .Fill, .Hug, text)
+            v.row("answers", ui.Box { h: .Hug, gap: 8.0, justify: .End, pad: insets(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+                button(mut v, art, "restart", Button { label: "Restart as administrator", look: .Primary }, .Confirm { restart: true })
+                button(mut v, art, "cancel", Button { label: "Cancel" }, .Confirm { restart: false })
+            }
+        }
+    }
+}

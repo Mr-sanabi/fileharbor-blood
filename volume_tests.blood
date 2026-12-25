@@ -1,0 +1,139 @@
+namespace fileharbor
+
+/// A geometry reply for an MFT with this many 1024-byte records.
+priv fn geometry_reply(records: u64) -> Vec<u8> {
+    let data = Vec.zeroed_u8(128)
+    data.put_u64_le(16, 1 << 40)
+    data.put_u32_le(40, 512)
+    data.put_u32_le(44, 4096)
+    data.put_u32_le(48, 1024)
+    data.put_u64_le(56, records * 1024)
+    data.put_u64_le(64, 786_432)
+    data.put_u32_le(96, 32)
+    data.put_u16_le(100, 3)
+    data.put_u16_le(102, 1)
+    data
+}
+
+priv fn geometry_of(records: u64) -> Geometry fails { ScanError } { Geometry.decode(geometry_reply(records))? }
+
+priv fn geometry_refused(data: [u8]) -> bool {
+    try {
+        let _ = Geometry.decode(data)?
+        false
+    } catch { ScanError { .. } => true }
+}
+
+test "geometry accepts large tables up to the NTFS file limit" {
+    let accepted: Vec<u64> = [6, 2_000_001, 50_000_000, MAX_RECORDS]
+    for records in accepted { assert geometry_of(records)?.count() == records }
+    assert geometry_refused(geometry_reply(5))
+    assert geometry_refused(geometry_reply(MAX_RECORDS + 1))
+}
+
+test "a short or damaged geometry reply is refused without a trap" {
+    let reply = geometry_reply(100)
+    for length in 0u64..104 { assert geometry_refused(reply.view_of()[..length]) }
+    let refused: u64 = 0
+    let values: Vec<u8> = [0, 1, 127, 128, 255]
+    for offset in 0..reply.len() {
+        for value in values {
+            let data = reply.clone()
+            data[offset] = value
+            if geometry_refused(data) { refused += 1 }
+        }
+    }
+    assert refused > 0
+}
+
+struct GrowthRun {
+    complete: Option<bool>
+    passes: Vec<(u64, u64)>
+}
+
+/// Follow a table that reports each of `sizes` after one pass. `.None` is a refused change.
+priv fn follow(sizes: Vec<u64>) -> GrowthRun fails { ScanError } {
+    let passes: Vec<(u64, u64)> = []
+    let initial = geometry_of(100)?
+    let complete = try {
+        Option<bool>.Some(follow_growth(initial) { low, high =>
+            passes.push((low, high))
+            geometry_of(sizes[passes.len() - 1])?
+        }?)
+    } catch { ScanError { .. } => .None }
+    GrowthRun { complete, passes }
+}
+
+test "growth is followed until the table stops growing" {
+    let still = follow([100])?
+    let one: Vec<(u64, u64)> = [(0, 100)]
+    assert still.complete == .Some(true) && still.passes == one
+    let growing = follow([120, 121, 121])?
+    let three: Vec<(u64, u64)> = [(0, 100), (100, 120), (120, 121)]
+    assert growing.complete == .Some(true) && growing.passes == three
+    let endless = follow([110, 120, 130, 140])?
+    assert endless.complete == .Some(false) && endless.passes.len() == GROWTH_PASSES
+    assert follow([99])?.complete.is_none()
+    assert follow([120, 110])?.complete.is_none()
+}
+
+priv fn growth_accepted(initial: Geometry, reply: Vec<u8>) -> bool {
+    try {
+        initial.check_growth(Geometry.decode(reply)?)?
+        true
+    } catch { ScanError { .. } => false }
+}
+
+test "growth check rejects a different volume" {
+    let initial = geometry_of(100)?
+    let other = geometry_reply(120)
+    assert growth_accepted(initial, other)
+    other[0] = 1
+    assert !growth_accepted(initial, other)
+}
+
+/// The ordinals in the range among records 0, 3, 4, 9 and 12, in the order they are visited.
+priv fn visited(low: u64, high: u64) -> Vec<u64> {
+    let used: Vec<u64> = [12, 9, 4, 3, 0]
+    let seen: Vec<u64> = []
+    enumerate_down(low, high) { number =>
+        let found: u64 = 0
+        for ordinal in used {
+            if ordinal <= number {
+                found = ordinal
+                break
+            }
+        }
+        if found >= low { seen.push(found) }
+        found
+    }
+    seen
+}
+
+test "enumeration visits each used record in the range once" {
+    let first: Vec<u64> = [9, 4, 3, 0]
+    assert visited(0, 10) == first
+    let second: Vec<u64> = [12]
+    assert visited(10, 13) == second
+    assert visited(10, 12).is_empty()
+}
+
+test "Windows reports available memory" {
+    provide { Win32 } { assert (available_memory() ?? 0) != 0 }
+}
+
+test "damaged records are reported instead of stopping enumeration" {
+    let data = Vec.zeroed_u8(1024)
+    put(mut data, 0, b"BAAD")
+    assert ioctl_record(1 << 48, mut data.view_of_mut()).is_none()
+    put(mut data, 0, b"FILE")
+    data.put_u16_le(16, 2)
+    data.put_u16_le(20, 56)
+    data[22] = 1
+    data.put_u32_le(24, 64)
+    data.put_u32_le(28, 1024)
+    data.put_u32_le(56, std.u32.MAX)
+    assert ioctl_record(2 << 48, mut data.view_of_mut()).is_some()
+    assert ioctl_record(0, mut data.view_of_mut()).is_some()
+    assert ioctl_record(3 << 48, mut data.view_of_mut()).is_none()
+}

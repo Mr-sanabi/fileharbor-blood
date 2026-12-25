@@ -1,0 +1,21 @@
+Package {
+    name: "fileharbor"
+    version: "0.1.0"
+    entry: "fileharbor.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: [
+            "GetLastError",
+            "GlobalMemoryStatusEx",
+            "GetDriveTypeW",
+            "DeviceIoControl",
+            "CloseHandle",
+            "CreateFileW",
+            "OpenFileById",
+            "GetFileInformationByHandleEx",
+            "GetFinalPathNameByHandleW",
+            "CompareStringOrdinal",
+            "LCMapStringEx",
+        ]
+    }
+}
