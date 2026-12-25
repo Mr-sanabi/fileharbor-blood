@@ -44,7 +44,7 @@ pub struct FileIdDescriptor {
 }
 
 @target(os: "windows")
-pub extern service Win32 {
+pub shareable extern service Win32 {
     fn last_error() -> u32 = "GetLastError";
     fn memory_status(mut status: MemoryStatus) -> i32 = "GlobalMemoryStatusEx";
     fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";

@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "scanner"]
+    members: ["scanner", "gui"]
     toolchain: "0.0.22"
 }
