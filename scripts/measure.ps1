@@ -2,6 +2,7 @@
 #Requires -RunAsAdministrator
 # Compares the JSON of both scanners on the mounted test volumes, then times them in turn.
 # The Rust scanner opens and closes its window by itself in every timed run.
+# Exits with code 1 when the JSON differs.
 [CmdletBinding()]
 param(
     [string]$Rust = (Join-Path $PSScriptRoot '..\.tools\rust-target\release\fileharbor-native-rust.exe'),
@@ -73,4 +74,8 @@ $summary = foreach ($group in $rows | Group-Object volume, version) {
 }
 $summary | Export-Csv -LiteralPath (Join-Path $out 'summary.csv') -NoTypeInformation -Encoding UTF8
 $summary | Format-Table | Out-String | Write-Host
-if ($failed) { Write-Host 'The JSON differs. See the *-compare.txt files.' }
+if ($failed) {
+    Write-Host 'The JSON differs. See the *-compare.txt files.'
+    exit 1
+}
+exit 0

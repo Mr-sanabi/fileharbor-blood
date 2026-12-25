@@ -42,11 +42,7 @@ $volumes = [ordered]@{}
 foreach ($name in $images.Keys) {
     $image = Join-Path $out "$name.vhdx"
     if (Test-Path -LiteralPath $image) { throw "$image already exists. Run make-volumes.ps1 -Remove first." }
-    $script = Join-Path $out 'diskpart.txt'
-    "create vdisk file=`"$image`" maximum=$($images[$name]) type=expandable" | Out-File -LiteralPath $script -Encoding ascii
-    $text = diskpart.exe /s $script
-    if ($LASTEXITCODE -ne 0) { throw ($text -join "`n") }
-    Remove-Item -LiteralPath $script -Confirm:$false
+    [Fixture]::Disk($image, $images[$name] * 1MB)
     try {
         Mount-DiskImage -ImagePath $image | Out-Null
         $disk = Get-ImageDisk $image

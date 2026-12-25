@@ -1,4 +1,5 @@
-// Fills the test volumes. Only make-volumes.ps1 calls it, with the letter of a volume it just formatted.
+// Creates the disk images and fills the test volumes. Only make-volumes.ps1 calls it, with the path of
+// an image that does not exist yet or the letter of a volume it just formatted.
 using System;
 using System.ComponentModel;
 using System.IO;
@@ -15,7 +16,26 @@ public static class Fixture
     [DllImport("kernel32", SetLastError = true)]
     static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int inputLength, IntPtr output, int outputLength, out int returned, IntPtr overlapped);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct StorageType { public uint Device; public Guid Vendor; }
+    // CREATE_VIRTUAL_DISK_PARAMETERS, version 1.
+    [StructLayout(LayoutKind.Sequential)]
+    struct DiskParameters { public int Version, Padding; public Guid Id; public ulong Size; public uint Block, Sector; public IntPtr Parent, Source; }
+    [DllImport("virtdisk", CharSet = CharSet.Unicode)]
+    static extern int CreateVirtualDisk(ref StorageType type, string path, uint access, IntPtr security, uint flags, uint providerFlags, ref DiskParameters parameters, IntPtr overlapped, out SafeFileHandle handle);
+
     const uint SetCompression = 0x9C040, SetSparse = 0x900C4;
+
+    // An expandable .vhdx with 512-byte sectors. diskpart cannot do this: it reads its script in the ANSI code page.
+    public static void Disk(string path, long size)
+    {
+        StorageType type = new StorageType { Device = 3, Vendor = new Guid("EC984AEC-A0F9-47E9-901F-71415A66345B") };
+        DiskParameters parameters = new DiskParameters { Version = 1, Size = (ulong)size, Sector = 512 };
+        SafeFileHandle handle;
+        int code = CreateVirtualDisk(ref type, path, 0x003F0000, IntPtr.Zero, 0, 0, ref parameters, IntPtr.Zero, out handle);
+        if (code != 0) throw new Win32Exception(code, path);
+        handle.Dispose();
+    }
 
     static void Check(bool ok, string what) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), what); }
 
