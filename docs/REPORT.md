@@ -4,7 +4,7 @@ December 2026. Blood 0.0.22 on Windows x64 (experimental), compared with FileHar
 
 The goal was to port the scanner core, check that it gives the same result, and compare it with the original fairly. Porting stopped at the scanner: no interface, no optimization, no polish. The window in `gui` was added later. This report covers it only in [The window](#the-window).
 
-The comparison and the measurements were made before the repository was reorganized. Since then the files moved into `scanner` and `gui`, and the scanner changed in one word: `shareable` in `volume.blood`, which the window needs. The numbers were not taken again.
+The comparison and the measurements were made before the repository was reorganized. Since then the files moved into `scanner` and `gui`, and the scanner changed in one word: `shareable` in `volume.blood`, which the window needs. The comparison was then repeated and again found 0 differences in all four scans. The numbers below are still the original ones.
 
 ## What was ported
 
