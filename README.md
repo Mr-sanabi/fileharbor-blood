@@ -4,6 +4,8 @@ A port of the [FileHarbor](https://github.com/Mr-sanabi/FileHarbor) disk scanner
 
 ![The FileHarbor window with a scanned folder](docs/window.png)
 
+*`≥` marks a total that is missing some data. Here the scanner skipped one item.*
+
 ## Results
 
 Full scans of two test volumes, in milliseconds. Median (min–max) of 10 release runs:

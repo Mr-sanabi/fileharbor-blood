@@ -1,1 +1,5 @@
 * text=auto eol=lf
+# GitHub does not know Blood and would show only the helper scripts.
+*.ps1 linguist-detectable=false
+*.mjs linguist-detectable=false
+*.cs linguist-detectable=false

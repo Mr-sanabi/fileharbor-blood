@@ -26,7 +26,9 @@ The scanner has 41 tests:
 
 A small mutation check then broke the port in 6 ways, and 3 of them went unnoticed. Two were gaps in the Rust tests as well: the order of hard links, and the logical size after a size conflict. The third was a gap in a new test. Blood now has checks for all three.
 
-`blood test --engine vm` runs 28 of the 41 tests without LLVM. It refuses the other 13 because they need native execution.
+For both packages together, `blood test --engine vm` runs 43 of the 72 tests
+without LLVM, 28 of them from the scanner. It refuses the rest, mostly because
+they need native execution.
 
 ## Comparing the output
 
@@ -66,7 +68,6 @@ Ten release runs of each version per volume, with the order swapped every round.
 - On the large volume Rust was faster in 7 of 10 pairs and Blood in 3. Blood's median is 4% higher, and the ranges overlap.
 - `parse` and `tree` were faster in Blood in all 10 pairs on the large volume.
 - `mft_read` takes 80% of the Rust scan and 86% of the Blood scan. It is mostly time inside Windows calls.
-
 - The `mft_read` times of Blood varied more. I don't know why.
 
 The machine was a Ryzen 7 7800X3D with 32 GB of RAM and Windows 11. Both versions scanned the same VHDX volumes, mounted read-only, and took turns going first. Each program timed the same stages itself. The setups were not identical:
